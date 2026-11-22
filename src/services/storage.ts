@@ -16,6 +16,7 @@ import {
   GazoilConfig,
   GazoilMouvementType,
   AffectationTache,
+  OuvrierDomaineAffectation,
   TacheSerreConfig,
   UserAccount,
   UserRole,
@@ -48,6 +49,7 @@ export const STORAGE_KEYS = {
   TACHES: 'agripointage_taches_v1',
   POINTAGES: 'agripointage_pointages_v1',
   AFFECTATIONS: 'agripointage_affectations_v1',
+  OUVRIER_DOMAINES_AFFECTATIONS: 'agripointage_ouvrier_domaine_affectations_v1',
   TACHE_SERRES: 'agripointage_tache_serres_v1',
   HEURES_SUPP: 'agripointage_heures_supp_v1',
   TACHES_SUPP: 'agripointage_taches_supp_v1',
@@ -61,11 +63,43 @@ export const STORAGE_KEYS = {
   RECOLTE: 'agripointage_recolte_v1',
   SYNC_QUEUE: 'agripointage_sync_queue_v1',
   POINTAGE_SYNC_QUEUE: 'agripointage_pointage_sync_queue_v1',
+  REMOTE_HYDRATED: 'agripointage_remote_hydrated_v1',
 };
+
+function isRemoteHydrated(table: string, companyId: string): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.REMOTE_HYDRATED);
+    if (!raw) return false;
+    const map = JSON.parse(raw);
+    const list: unknown = map?.[table];
+    return Array.isArray(list) && list.includes(companyId);
+  } catch {
+    return false;
+  }
+}
+
+function markRemoteHydrated(table: string, companyId: string): void {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.REMOTE_HYDRATED);
+    const map: Record<string, string[]> = raw ? JSON.parse(raw) : {};
+    const current = Array.isArray(map[table]) ? map[table] : [];
+    if (!current.includes(companyId)) {
+      map[table] = [...current, companyId];
+      localStorage.setItem(STORAGE_KEYS.REMOTE_HYDRATED, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function resolveQueueForTable(table: string): string {
   const lower = String(table || '').toLowerCase();
-  if (lower === 'pointages' || lower === 'affectations' || lower === 'tache_serres') {
+  if (
+    lower === 'pointages' ||
+    lower === 'affectations' ||
+    lower === 'tache_serres' ||
+    lower === 'ouvrier_domaine_affectations'
+  ) {
     return OUTBOX_KEYS.POINTAGE;
   }
   if (lower.includes('recolte')) return OUTBOX_KEYS.RECOLTE;
@@ -215,11 +249,11 @@ export const GUEST_USER: UserAccount = {
 
 // Domaines par défaut (Ordre spécifié : D2, D3, D5, D1, D4)
 export const DEFAULT_DOMAINES: Domaine[] = [
-  { id: 'dom_d2', nom: 'D2', ordre: 1 },
-  { id: 'dom_d3', nom: 'D3', ordre: 2 },
-  { id: 'dom_d5', nom: 'D5', ordre: 3 },
-  { id: 'dom_d1', nom: 'D1', ordre: 4 },
-  { id: 'dom_d4', nom: 'D4', ordre: 5 },
+  { id: 'dom_d2', company_id: 'cie_lahcen_pointeur', nom: 'D2', ordre: 1 },
+  { id: 'dom_d3', company_id: 'cie_lahcen_pointeur', nom: 'D3', ordre: 2 },
+  { id: 'dom_d5', company_id: 'cie_lahcen_pointeur', nom: 'D5', ordre: 3 },
+  { id: 'dom_d1', company_id: 'cie_lahcen_pointeur', nom: 'D1', ordre: 4 },
+  { id: 'dom_d4', company_id: 'cie_lahcen_pointeur', nom: 'D4', ordre: 5 },
 ];
 export const DEFAULT_DOMAINE_ID = 'dom_d2';
 
@@ -479,20 +513,30 @@ export function initStorage(): void {
           }
         });
 
-        // Assurer la présence des tâches officielles du barème pour la société active
-        const existingNames = new Set(parsedTaches.map((t) => t.nom.toUpperCase().trim()));
-        const financialDefaults = [
-          { id: 'tch_stationnaire', company_id: DEFAULT_COMPANY.id, code: 'STA01', nom: 'STATIONNAIRE', couleur: '#0284c7', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
-          { id: 'tch_ebourgeonnage_d5', company_id: DEFAULT_COMPANY.id, code: 'EBD05', nom: 'ÉBOURGEONNAGE D5', couleur: '#ea580c', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
-          { id: 'tch_traitement_phyto', company_id: DEFAULT_COMPANY.id, code: 'PHY01', nom: 'TRAITEMENT PHYTO', couleur: '#dc2626', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
-          { id: 'tch_instable', company_id: DEFAULT_COMPANY.id, code: 'INS01', nom: 'INSTABLE', couleur: '#16a34a', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
-        ];
-        financialDefaults.forEach((def) => {
-          if (!existingNames.has(def.nom)) {
-            parsedTaches.push(def);
-            updated = true;
-          }
-        });
+        // Assurer la présence des tâches officielles du barème uniquement pour DEFAULT_COMPANY tant que la base n'a pas encore été hydratée depuis Supabase ou personnalisée
+        const defaultCompanyTaches = parsedTaches.filter(
+          (t) => !t.company_id || t.company_id === DEFAULT_COMPANY.id
+        );
+        const shouldSeedFinancialDefaults =
+          !isRemoteHydrated('taches', DEFAULT_COMPANY.id) &&
+          defaultCompanyTaches.length > 0 &&
+          defaultCompanyTaches.every((t) => isProvisionalDefaultTache(t));
+
+        if (shouldSeedFinancialDefaults) {
+          const existingNames = new Set(defaultCompanyTaches.map((t) => t.nom.toUpperCase().trim()));
+          const financialDefaults = [
+            { id: 'tch_stationnaire', company_id: DEFAULT_COMPANY.id, code: 'STA01', nom: 'STATIONNAIRE', couleur: '#0284c7', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
+            { id: 'tch_ebourgeonnage_d5', company_id: DEFAULT_COMPANY.id, code: 'EBD05', nom: 'ÉBOURGEONNAGE D5', couleur: '#ea580c', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
+            { id: 'tch_traitement_phyto', company_id: DEFAULT_COMPANY.id, code: 'PHY01', nom: 'TRAITEMENT PHYTO', couleur: '#dc2626', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
+            { id: 'tch_instable', company_id: DEFAULT_COMPANY.id, code: 'INS01', nom: 'INSTABLE', couleur: '#16a34a', ouvriers_autorises: 'tous' as const, createdAt: new Date().toISOString() },
+          ];
+          financialDefaults.forEach((def) => {
+            if (!existingNames.has(def.nom)) {
+              parsedTaches.push(def);
+              updated = true;
+            }
+          });
+        }
 
         if (updated) {
           safeSetItem(STORAGE_KEYS.TACHES, JSON.stringify(parsedTaches));
@@ -529,18 +573,22 @@ export function initStorage(): void {
       affs.forEach((a) => {
         if (a && a.id && a.tache_id && !seenAffIds.has(a.id)) {
           seenAffIds.add(a.id);
+          const domPart = a.domaine_id || DEFAULT_DOMAINE_ID;
           workersWithAffs.add(`${a.company_id}_${a.date}_${a.ouvrier_id}`);
+          workersWithAffs.add(`${a.company_id}_${a.date}_${a.ouvrier_id}_${domPart}`);
           cleanAffs.push(a);
         }
       });
 
-      // 2. Synchroniser les pointages anciens ayant tache_id vers cleanAffs uniquement si l'ouvrier n'a pas encore d'affectation ce jour-là
+      // 2. Synchroniser les pointages anciens ayant tache_id vers cleanAffs uniquement si l'ouvrier n'a pas encore d'affectation ce jour-là (ou dans ce domaine)
       let affsModified = cleanAffs.length !== affs.length;
       ptgs.forEach((p) => {
         if (p.tache_id && p.present !== false) {
-          const key = `${p.company_id}_${p.date}_${p.ouvrier_id}`;
-          if (!workersWithAffs.has(key)) {
-            workersWithAffs.add(key);
+          const domPart = p.domaine_id || DEFAULT_DOMAINE_ID;
+          const keyDom = `${p.company_id}_${p.date}_${p.ouvrier_id}_${domPart}`;
+          if (!workersWithAffs.has(keyDom)) {
+            workersWithAffs.add(keyDom);
+            workersWithAffs.add(`${p.company_id}_${p.date}_${p.ouvrier_id}`);
             cleanAffs.push({
               id: `aff_sync_${p.id}`,
               company_id: p.company_id,
@@ -552,25 +600,35 @@ export function initStorage(): void {
               serre_nom: p.serre_nom || null,
               date: p.date,
               timestamp: p.timestamp || Date.now(),
+              prix: p.prix ?? null,
+              tarif_excep: p.tarif_excep ?? null,
             });
             affsModified = true;
           }
         }
       });
 
-      // 3. Aligner pointages.tache_id sur la première affectation active pour rétrocompatibilité (sans jamais supprimer les autres affectations)
+      // 3. Aligner pointages.tache_id sur la première affectation active du même domaine (ou globale en fallback)
       const firstAffMap = new Map<string, string>();
+      const firstAffDomMap = new Map<string, string>();
       cleanAffs.forEach((a) => {
         const key = `${a.company_id}_${a.date}_${a.ouvrier_id}`;
+        const domPart = a.domaine_id || DEFAULT_DOMAINE_ID;
+        const keyDom = `${key}_${domPart}`;
         if (!firstAffMap.has(key)) {
           firstAffMap.set(key, a.tache_id);
+        }
+        if (!firstAffDomMap.has(keyDom)) {
+          firstAffDomMap.set(keyDom, a.tache_id);
         }
       });
 
       let ptgsModified = false;
       ptgs.forEach((p) => {
         const key = `${p.company_id}_${p.date}_${p.ouvrier_id}`;
-        const firstTacheId = firstAffMap.get(key) || null;
+        const domPart = p.domaine_id || DEFAULT_DOMAINE_ID;
+        const keyDom = `${key}_${domPart}`;
+        const firstTacheId = firstAffDomMap.get(keyDom) || firstAffMap.get(key) || null;
         if (p.tache_id !== firstTacheId) {
           p.tache_id = firstTacheId;
           ptgsModified = true;
@@ -585,6 +643,9 @@ export function initStorage(): void {
       }
     } catch {
       // ignore
+    }
+    if (!localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS)) {
+      safeSetItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, JSON.stringify([]));
     }
     if (!localStorage.getItem(STORAGE_KEYS.HEURES_SUPP)) {
       safeSetItem(STORAGE_KEYS.HEURES_SUPP, JSON.stringify([]));
@@ -614,13 +675,19 @@ export function initStorage(): void {
         const parsedSerres: Serre[] = JSON.parse(localStorage.getItem(STORAGE_KEYS.SERRES) || '[]');
         let serresUpdated = false;
         const canonicalById = new Map(DEFAULT_SERRES.map((s) => [s.id, s]));
+        const defaultCompanySerres = parsedSerres.filter(
+          (s) => s && (!s.company_id || s.company_id === DEFAULT_COMPANY.id)
+        );
+        const otherCompanySerres = parsedSerres.filter(
+          (s) => s && s.company_id && s.company_id !== DEFAULT_COMPANY.id
+        );
 
-        // 1. Retirer l'enregistrement erroné serre_23 de D3, éliminer les doublons de D2 (serre 1..15) et normaliser domaine_id/ordre
+        // 1. Retirer l'enregistrement erroné serre_23 de D3, éliminer les doublons de D2 (serre 1..15) uniquement pour l'entreprise historique
         const cleanedSerres: Serre[] = [];
         const seenD2Numbers = new Set<number>();
         const seenIds = new Set<string>();
 
-        for (const s of parsedSerres) {
+        for (const s of defaultCompanySerres) {
           if (isAnomalousDuplicateSerre23(s)) {
             serresUpdated = true;
             continue;
@@ -652,9 +719,11 @@ export function initStorage(): void {
           if (canon) {
             const needsDomaineFix = !s.domaine_id || (canon.domaine_id && s.domaine_id !== canon.domaine_id);
             const needsOrdreFix = s.ordre !== canon.ordre;
-            if (needsDomaineFix || needsOrdreFix) {
+            const needsCompanyFix = !s.company_id;
+            if (needsDomaineFix || needsOrdreFix || needsCompanyFix) {
               cleanedSerres.push({
                 ...s,
+                company_id: s.company_id || DEFAULT_COMPANY.id,
                 domaine_id: canon.domaine_id,
                 ordre: canon.ordre,
               });
@@ -662,30 +731,38 @@ export function initStorage(): void {
               continue;
             }
           }
-          cleanedSerres.push(s);
+          cleanedSerres.push(s.company_id ? s : { ...s, company_id: DEFAULT_COMPANY.id });
+          if (!s.company_id) serresUpdated = true;
         }
 
-        // 2. Injecter les serres canoniques manquantes (D2, D3, D5) sans créer de doublons
-        DEFAULT_SERRES.forEach((defSerre) => {
-          const targetDom = (defSerre.domaine_id || '').trim().toLowerCase();
-          const exists = cleanedSerres.some((s) => {
-            if (s.id === defSerre.id) return true;
-            const sDom = (s.domaine_id || '').trim().toLowerCase();
-            return (
-              sDom === targetDom &&
-              (s.code.trim().toUpperCase() === defSerre.code.toUpperCase() ||
-                s.nom.trim().toUpperCase() === defSerre.nom.toUpperCase())
-            );
+        // 2. Injecter les serres canoniques manquantes uniquement si DEFAULT_COMPANY n'a pas encore été hydratée depuis Supabase ou personnalisée
+        const shouldSeedDefaultSerres =
+          !isRemoteHydrated('serres', DEFAULT_COMPANY.id) &&
+          cleanedSerres.length > 0 &&
+          cleanedSerres.every((s) => isProvisionalDefaultSerre(s));
+
+        if (shouldSeedDefaultSerres) {
+          DEFAULT_SERRES.forEach((defSerre) => {
+            const targetDom = (defSerre.domaine_id || '').trim().toLowerCase();
+            const exists = cleanedSerres.some((s) => {
+              if (s.id === defSerre.id) return true;
+              const sDom = (s.domaine_id || '').trim().toLowerCase();
+              return (
+                sDom === targetDom &&
+                (s.code.trim().toUpperCase() === defSerre.code.toUpperCase() ||
+                  s.nom.trim().toUpperCase() === defSerre.nom.toUpperCase())
+              );
+            });
+            if (!exists) {
+              cleanedSerres.push(defSerre);
+              serresUpdated = true;
+            }
           });
-          if (!exists) {
-            cleanedSerres.push(defSerre);
-            serresUpdated = true;
-          }
-        });
+        }
 
         if (serresUpdated) {
           cleanedSerres.sort((a, b) => a.ordre - b.ordre);
-          safeSetItem(STORAGE_KEYS.SERRES, JSON.stringify(cleanedSerres));
+          safeSetItem(STORAGE_KEYS.SERRES, JSON.stringify([...cleanedSerres, ...otherCompanySerres]));
         }
       } catch {
         // ignore
@@ -752,27 +829,39 @@ export function saveCompany(company: Partial<Company> & { nom: string }): Compan
   return updated;
 }
 
-// ------------------------- DOMAINES (D1 à D5) -------------------------
+// ------------------------- DOMAINES (D1 à D5, CLOISONNÉS PAR ENTREPRISE) -------------------------
 
-export function getDomaines(): Domaine[] {
+export function getDomaines(companyId?: string): Domaine[] {
   initStorage();
+  const targetCompanyId = (companyId || getActiveCompanyId()).trim();
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
-    const list: Domaine[] = raw ? JSON.parse(raw) : DEFAULT_DOMAINES;
-    return list.sort((a, b) => a.ordre - b.ordre);
+    const all: Domaine[] = raw ? JSON.parse(raw) : DEFAULT_DOMAINES;
+    const filtered = all
+      .filter((d) => {
+        if (!d || !d.id) return false;
+        if (d.company_id) return d.company_id === targetCompanyId;
+        return targetCompanyId === DEFAULT_COMPANY.id;
+      })
+      .map((d) => ({ ...d, company_id: d.company_id || targetCompanyId }));
+
+    if (filtered.length === 0) {
+      return targetCompanyId === DEFAULT_COMPANY.id ? [...DEFAULT_DOMAINES] : [];
+    }
+    return filtered.sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
   } catch {
-    return DEFAULT_DOMAINES;
+    return targetCompanyId === DEFAULT_COMPANY.id ? [...DEFAULT_DOMAINES] : [];
   }
 }
 
-export function getDefaultDomaineId(): string {
+export function getDefaultDomaineId(companyId?: string): string {
   initStorage();
   const id = localStorage.getItem(STORAGE_KEYS.DEFAULT_DOMAINE);
-  if (id) {
-    const list = getDomaines();
-    if (list.some((d) => d.id === id)) return id;
+  const list = getDomaines(companyId);
+  if (id && list.some((d) => d.id === id)) {
+    return id;
   }
-  return DEFAULT_DOMAINE_ID;
+  return list[0]?.id || DEFAULT_DOMAINE_ID;
 }
 
 export function setDefaultDomaineId(id: string): void {
@@ -781,65 +870,95 @@ export function setDefaultDomaineId(id: string): void {
   notifyListeners();
 }
 
-export function saveDomaine(dom: { id?: string; nom: string; ordre?: number }): Domaine {
+export function saveDomaine(
+  dom: { id?: string; nom: string; ordre?: number },
+  companyId?: string
+): Domaine {
   initStorage();
-  const list = getDomaines();
+  const targetCompanyId = (companyId || getActiveCompanyId()).trim();
+  const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
+  const all: Domaine[] = raw ? JSON.parse(raw) : [...DEFAULT_DOMAINES];
+  const otherCompanies = all.filter(
+    (d) => d && (d.company_id ? d.company_id !== targetCompanyId : targetCompanyId !== DEFAULT_COMPANY.id)
+  );
+  const companyList: any[] = all
+    .filter((d) => d && (d.company_id ? d.company_id === targetCompanyId : targetCompanyId === DEFAULT_COMPANY.id))
+    .map((d) => ({ ...d, company_id: d.company_id || targetCompanyId }));
+
   const nomClean = dom.nom.trim();
   const id = dom.id || `dom_${Date.now()}`;
-  const existingIdx = list.findIndex((d) => d.id === id);
+  const existingIdx = companyList.findIndex((d) => d.id === id);
 
-  const maxOrdre = list.reduce((max, d) => Math.max(max, d.ordre), 0);
+  const maxOrdre = companyList.reduce((max, d) => Math.max(max, d.ordre || 0), 0);
   const ordre =
-    dom.ordre !== undefined ? dom.ordre : existingIdx >= 0 ? list[existingIdx].ordre : maxOrdre + 1;
+    dom.ordre !== undefined ? dom.ordre : existingIdx >= 0 ? companyList[existingIdx].ordre : maxOrdre + 1;
 
   const updated: Domaine = {
     id,
-    nom: nomClean || `D${list.length + 1}`,
+    company_id: targetCompanyId,
+    nom: nomClean || `D${companyList.length + 1}`,
     ordre,
   };
 
   if (existingIdx >= 0) {
-    list[existingIdx] = updated;
+    companyList[existingIdx] = updated;
   } else {
-    list.push(updated);
+    companyList.push(updated);
   }
 
-  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify(list));
-  addToSyncQueue('domaines', { ...updated, company_id: getActiveCompanyId() }, 'upsert');
+  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify([...otherCompanies, ...companyList]));
+  addToSyncQueue('domaines', { ...updated, company_id: targetCompanyId }, 'upsert');
   notifyListeners();
   return updated;
 }
 
-export function updateDomainesOrder(domaines: Domaine[]): void {
+export function updateDomainesOrder(domaines: Domaine[], companyId?: string): void {
   initStorage();
-  const companyId = getActiveCompanyId();
+  const targetCompanyId = (companyId || getActiveCompanyId()).trim();
+  const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
+  const all: Domaine[] = raw ? JSON.parse(raw) : [...DEFAULT_DOMAINES];
+  const otherCompanies = all.filter(
+    (d) => d && (d.company_id ? d.company_id !== targetCompanyId : targetCompanyId !== DEFAULT_COMPANY.id)
+  );
   const updated = domaines.map((d, index) => ({
     ...d,
+    company_id: targetCompanyId,
     ordre: index + 1,
   }));
-  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify(updated));
-  updated.forEach((d) => addToSyncQueue('domaines', { ...d, company_id: companyId }, 'upsert'));
+  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify([...otherCompanies, ...updated]));
+  updated.forEach((d) => addToSyncQueue('domaines', { ...d, company_id: targetCompanyId }, 'upsert'));
   notifyListeners();
 }
 
-export function deleteDomaine(id: string): { success: boolean; error?: string } {
+export function deleteDomaine(
+  id: string,
+  companyId?: string
+): { success: boolean; error?: string } {
   initStorage();
-  let list = getDomaines();
-  if (list.length <= 1) {
+  const targetCompanyId = (companyId || getActiveCompanyId()).trim();
+  const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
+  const all: Domaine[] = raw ? JSON.parse(raw) : [...DEFAULT_DOMAINES];
+  const otherCompanies = all.filter(
+    (d) => d && (d.company_id ? d.company_id !== targetCompanyId : targetCompanyId !== DEFAULT_COMPANY.id)
+  );
+  let companyList = all.filter(
+    (d) => d && (d.company_id ? d.company_id === targetCompanyId : targetCompanyId === DEFAULT_COMPANY.id)
+  );
+  if (companyList.length <= 1) {
     return {
       success: false,
       error: 'Impossible de supprimer : au moins un domaine doit rester configuré.',
     };
   }
-  list = list.filter((d) => d.id !== id);
-  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify(list));
+  companyList = companyList.filter((d) => d.id !== id);
+  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify([...otherCompanies, ...companyList]));
 
   const defId = localStorage.getItem(STORAGE_KEYS.DEFAULT_DOMAINE);
-  if (defId === id && list.length > 0) {
-    safeSetItem(STORAGE_KEYS.DEFAULT_DOMAINE, list[0].id);
+  if (defId === id && companyList.length > 0) {
+    safeSetItem(STORAGE_KEYS.DEFAULT_DOMAINE, companyList[0].id);
   }
 
-  addToSyncQueue('domaines', { id, company_id: getActiveCompanyId() }, 'delete');
+  addToSyncQueue('domaines', { id, company_id: targetCompanyId }, 'delete');
   notifyListeners();
   return { success: true };
 }
@@ -1300,6 +1419,15 @@ export interface AddPointageResult {
   isDuplicate?: boolean;
 }
 
+export interface AddPointageOptions {
+  allowMultiDomaine?: boolean;
+  prix?: number | null;
+  created_by_id?: string | null;
+  created_by_nom?: string | null;
+  created_by_role?: string | null;
+  source_role?: string | null;
+}
+
 export function addPointage(
   companyId: string,
   ouvrierId: string,
@@ -1307,7 +1435,8 @@ export function addPointage(
   tacheId: string | null = null,
   domaineId?: string,
   serreId?: string | null,
-  serreNom?: string | null
+  serreNom?: string | null,
+  options?: AddPointageOptions
 ): AddPointageResult {
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   const all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
@@ -1323,10 +1452,20 @@ export function addPointage(
     };
   }
 
-  // RÈGLE CRUCIALE: Aucun doublon de pointage pour un même ouvrier et une même date
-  const existing = all.find(
-    (p) => p.company_id === companyId && p.date === date && p.ouvrier_id === ouvrierId
-  );
+  const targetDomaineId = domaineId || getDefaultDomaineId();
+  const allowMultiDomaine = Boolean(options?.allowMultiDomaine);
+
+  // En pointage classique, unicité par (company_id, date, ouvrier_id).
+  // En mode multi-domaine (Caporal Contractuel), l'unicité est par (company_id, date, ouvrier_id, domaine_id).
+  const existing = all.find((p) => {
+    if (p.company_id !== companyId || p.date !== date || p.ouvrier_id !== ouvrierId) {
+      return false;
+    }
+    if (allowMultiDomaine) {
+      return (p.domaine_id || getDefaultDomaineId()) === targetDomaineId;
+    }
+    return true;
+  });
 
   const now = new Date();
   const heure = now.toLocaleTimeString('fr-FR', {
@@ -1335,7 +1474,10 @@ export function addPointage(
     second: '2-digit',
   });
 
-  const targetDomaineId = domaineId || getDefaultDomaineId();
+  const prixClean =
+    options?.prix !== undefined && options?.prix !== null && Number.isFinite(Number(options.prix))
+      ? Math.round(Number(options.prix) * 100) / 100
+      : null;
 
   if (existing) {
     if (existing.present !== false) {
@@ -1343,7 +1485,9 @@ export function addPointage(
         success: false,
         isDuplicate: true,
         pointage: existing,
-        error: `L'ouvrier #${ouvrier.numero} (${ouvrier.nom}) est DÉJÀ POINTÉ aujourd'hui à ${existing.heure} !`,
+        error: allowMultiDomaine
+          ? `L'ouvrier #${ouvrier.numero} (${ouvrier.nom}) est déjà pointé aujourd'hui sur ce domaine.`
+          : `L'ouvrier #${ouvrier.numero} (${ouvrier.nom}) est DÉJÀ POINTÉ aujourd'hui à ${existing.heure} !`,
       };
     } else {
       // Était marqué absent : le repasser en présent sans doublon
@@ -1354,6 +1498,15 @@ export function addPointage(
       existing.serre_nom = serreNom || null;
       existing.heure = heure;
       existing.timestamp = now.getTime();
+      if (prixClean !== null) {
+        existing.prix = prixClean;
+        existing.tarif_excep = prixClean;
+        existing.remuneration = prixClean;
+      }
+      if (options?.created_by_id) existing.created_by_id = options.created_by_id;
+      if (options?.created_by_nom) existing.created_by_nom = options.created_by_nom;
+      if (options?.created_by_role) existing.created_by_role = options.created_by_role;
+      if (options?.source_role) existing.source_role = options.source_role;
       safeSetItem(STORAGE_KEYS.POINTAGES, JSON.stringify(all));
       addToPointageSyncQueue('pointages', existing, 'upsert');
 
@@ -1371,6 +1524,13 @@ export function addPointage(
           serre_nom: serreNom || null,
           date,
           timestamp: now.getTime(),
+          prix: prixClean,
+          tarif_excep: prixClean,
+          remuneration: prixClean,
+          created_by_id: options?.created_by_id || null,
+          created_by_nom: options?.created_by_nom || null,
+          created_by_role: options?.created_by_role || null,
+          source_role: options?.source_role || null,
         };
         allAff.push(newAff);
         safeSetItem(STORAGE_KEYS.AFFECTATIONS, JSON.stringify(allAff));
@@ -1395,6 +1555,13 @@ export function addPointage(
     serre_nom: serreNom || null,
     heure,
     timestamp: now.getTime(),
+    prix: prixClean,
+    tarif_excep: prixClean,
+    remuneration: prixClean,
+    created_by_id: options?.created_by_id || null,
+    created_by_nom: options?.created_by_nom || null,
+    created_by_role: options?.created_by_role || null,
+    source_role: options?.source_role || null,
   };
 
   all.push(newPointage);
@@ -1415,6 +1582,13 @@ export function addPointage(
       serre_nom: serreNom || null,
       date,
       timestamp: now.getTime(),
+      prix: prixClean,
+      tarif_excep: prixClean,
+      remuneration: prixClean,
+      created_by_id: options?.created_by_id || null,
+      created_by_nom: options?.created_by_nom || null,
+      created_by_role: options?.created_by_role || null,
+      source_role: options?.source_role || null,
     };
     allAff.push(newAff);
     safeSetItem(STORAGE_KEYS.AFFECTATIONS, JSON.stringify(allAff));
@@ -1467,21 +1641,33 @@ export function deletePointage(pointageId: string): void {
   all = all.filter((p) => p.id !== pointageId);
   safeSetItem(STORAGE_KEYS.POINTAGES, JSON.stringify(all));
   if (target) {
-    addToPointageSyncQueue('pointages', { id: target.id }, 'delete');
+    addToPointageSyncQueue('pointages', { id: target.id, company_id: target.company_id }, 'delete');
   }
 
-  // Supprimer également les affectations de tâches de cet ouvrier pour cette date
+  // Supprimer les affectations liées au domaine du pointage supprimé (sans effacer celles d'autres domaines du même jour)
   if (target) {
+    const hasOtherDomSameDay = all.some(
+      (p) =>
+        p.company_id === target.company_id &&
+        p.ouvrier_id === target.ouvrier_id &&
+        p.date === target.date
+    );
+    const targetDom = target.domaine_id || getDefaultDomaineId();
     const rawAff = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
     const allAff: AffectationTache[] = rawAff ? JSON.parse(rawAff) : [];
-    const removedAffs = allAff.filter(
-      (a) => a.company_id === target.company_id && a.ouvrier_id === target.ouvrier_id && a.date === target.date
-    );
-    const remainingAff = allAff.filter(
-      (a) => !(a.company_id === target.company_id && a.ouvrier_id === target.ouvrier_id && a.date === target.date)
-    );
+    const matchesTarget = (a: AffectationTache) => {
+      if (a.company_id !== target.company_id || a.ouvrier_id !== target.ouvrier_id || a.date !== target.date) {
+        return false;
+      }
+      if (!hasOtherDomSameDay) return true;
+      return (a.domaine_id || getDefaultDomaineId()) === targetDom;
+    };
+    const removedAffs = allAff.filter(matchesTarget);
+    const remainingAff = allAff.filter((a) => !matchesTarget(a));
     safeSetItem(STORAGE_KEYS.AFFECTATIONS, JSON.stringify(remainingAff));
-    removedAffs.forEach((a) => addToPointageSyncQueue('affectations', { id: a.id }, 'delete'));
+    removedAffs.forEach((a) =>
+      addToPointageSyncQueue('affectations', { id: a.id, company_id: target.company_id }, 'delete')
+    );
   }
 
   notifyListeners();
@@ -3281,84 +3467,88 @@ export function logoutUser(): void {
 
 export function getSerres(companyId: string): Serre[] {
   initStorage();
+  const targetCompanyId = (companyId || '').trim();
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.SERRES);
     const all: Serre[] = raw ? JSON.parse(raw) : [];
     const filtered = all.filter(
-      (s) => !isAnomalousDuplicateSerre23(s) && (s.company_id === companyId || !s.company_id)
+      (s) =>
+        !isAnomalousDuplicateSerre23(s) &&
+        (s.company_id === targetCompanyId || (!s.company_id && targetCompanyId === DEFAULT_COMPANY.id))
     );
     if (filtered.length === 0) {
-      return DEFAULT_SERRES;
+      return targetCompanyId === DEFAULT_COMPANY.id ? DEFAULT_SERRES : [];
     }
     return filtered.sort((a, b) => a.ordre - b.ordre);
   } catch (e) {
     console.error('Erreur getSerres:', e);
-    return DEFAULT_SERRES;
+    return targetCompanyId === DEFAULT_COMPANY.id ? DEFAULT_SERRES : [];
   }
 }
 
 export function reconcileSerresFromRemote(
   remoteSerres: Serre[],
-  remoteDomaines?: Domaine[]
+  remoteDomaines?: Domaine[],
+  companyId?: string
 ): void {
   initStorage();
+  const targetCompanyId = (
+    companyId ||
+    remoteSerres?.find((s) => s?.company_id)?.company_id ||
+    remoteDomaines?.find((d) => d?.company_id)?.company_id ||
+    getActiveCompanyId()
+  ).trim();
   let changed = false;
 
   if (Array.isArray(remoteDomaines) && remoteDomaines.length > 0) {
-    try {
-      const localDomsRaw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
-      const localDoms: Domaine[] = localDomsRaw ? JSON.parse(localDomsRaw) : [...DEFAULT_DOMAINES];
-      const domMap = new Map<string, Domaine>(localDoms.map((d) => [d.id, d]));
-      remoteDomaines.forEach((rd) => {
-        if (rd && rd.id) {
-          domMap.set(rd.id, { id: rd.id, nom: rd.nom, ordre: rd.ordre });
-        }
-      });
-      const nextDoms = Array.from(domMap.values()).sort((a, b) => a.ordre - b.ordre);
-      const nextJson = JSON.stringify(nextDoms);
-      if (nextJson !== localDomsRaw) {
-        safeSetItem(STORAGE_KEYS.DOMAINES, nextJson);
-        changed = true;
-      }
-    } catch {
-      // ignore
-    }
+    reconcileDomainesFromRemote(targetCompanyId, remoteDomaines);
   }
 
   if (Array.isArray(remoteSerres) && remoteSerres.length > 0) {
     try {
       const localRaw = localStorage.getItem(STORAGE_KEYS.SERRES);
-      const localList: Serre[] = localRaw ? JSON.parse(localRaw) : [];
-      const mergedMap = new Map<string, Serre>();
+      const allLocal: Serre[] = localRaw ? JSON.parse(localRaw) : [];
+      const otherCompanies = allLocal.filter(
+        (s) => s && (s.company_id ? s.company_id !== targetCompanyId : targetCompanyId !== DEFAULT_COMPANY.id)
+      );
+      const companyLocal = allLocal
+        .filter(
+          (s) =>
+            s &&
+            !isAnomalousDuplicateSerre23(s) &&
+            (s.company_id ? s.company_id === targetCompanyId : targetCompanyId === DEFAULT_COMPANY.id)
+        )
+        .map((s) => ({ ...s, company_id: s.company_id || targetCompanyId }));
 
-      // Conserver d'abord les serres locales valides (sauf anomalie serre_23)
-      for (const ls of localList) {
-        if (ls && ls.id && !isAnomalousDuplicateSerre23(ls)) {
-          mergedMap.set(ls.id, ls);
-        }
-      }
+      const validRemote = remoteSerres
+        .filter((rs) => rs && rs.id && !isAnomalousDuplicateSerre23(rs) && (!rs.company_id || rs.company_id === targetCompanyId))
+        .map((rs) => ({ ...rs, company_id: rs.company_id || targetCompanyId }));
 
-      // Fusionner les serres officielles distantes (en excluant toute anomalie serre_23)
-      const remoteIds = new Set<string>();
-      for (const rs of remoteSerres) {
-        if (!rs || !rs.id || isAnomalousDuplicateSerre23(rs)) continue;
-        remoteIds.add(rs.id);
-        mergedMap.set(rs.id, {
-          ...mergedMap.get(rs.id),
-          ...rs,
+      if (validRemote.length > 0) {
+        let mergedCompany = mergeCollectionWithConflictLog<Serre>({
+          table: 'serres',
+          queueKey: OUTBOX_KEYS.REFERENTIELS,
+          localItems: companyLocal,
+          remoteItems: validRemote,
+          getId: (s) => s.id,
+          getCompanyId: (s) => s.company_id,
+          scopedCompanyId: targetCompanyId,
+          preserveLocalNotInRemote: true,
+          isProvisionalLocal: isProvisionalDefaultSerre,
         });
-      }
 
-      // Retirer les serres canoniques obsolètes (ex: serre_23) si le serveur fait autorité
-      if (remoteIds.size > 0 && mergedMap.has('serre_23') && !remoteIds.has('serre_23')) {
-        mergedMap.delete('serre_23');
-      }
+        const remoteIdSet = new Set(validRemote.map((s) => s.id));
+        if (!remoteIdSet.has('serre_23')) {
+          mergedCompany = mergedCompany.filter((s) => s.id !== 'serre_23');
+        }
+        mergedCompany.sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
 
-      const mergedList = Array.from(mergedMap.values()).sort((a, b) => a.ordre - b.ordre);
-      const nextJson = JSON.stringify(mergedList);
-      if (nextJson !== localRaw) {
-        safeSetItem(STORAGE_KEYS.SERRES, nextJson);
-        changed = true;
+        const nextJson = JSON.stringify([...otherCompanies, ...mergedCompany]);
+        if (nextJson !== localRaw) {
+          safeSetItem(STORAGE_KEYS.SERRES, nextJson);
+          changed = true;
+        }
+        markRemoteHydrated('serres', targetCompanyId);
       }
     } catch {
       // ignore
@@ -3537,6 +3727,7 @@ export function getRecoltes(companyId: string, filter?: RecolteFilter): RecolteE
 export function addRecolteEntries(
   companyId: string,
   entries: Array<{
+    id?: string;
     date: string;
     serre_id: string;
     serre_nom: string;
@@ -3547,9 +3738,13 @@ export function addRecolteEntries(
     notes?: string;
     type_operation?: RecolteOperationType;
     domaine_id?: string | null;
+    import_source?: 'manual' | 'photo_ocr';
+    import_batch_id?: string;
+    photo_content_signature?: string;
+    photo_raw_hash?: string;
   }>,
   author: { id: string; nom: string }
-): { success: boolean; error?: string; count: number; added: RecolteEntry[] } {
+): { success: boolean; error?: string; code?: string; count: number; added: RecolteEntry[] } {
   initStorage();
 
   if (!entries || entries.length === 0) {
@@ -3559,10 +3754,22 @@ export function addRecolteEntries(
   // Validation stricte des quantités
   for (const item of entries) {
     const qty = Number(item.caisses);
-    if (isNaN(qty) || qty <= 0) {
+    if (!Number.isFinite(qty) || qty <= 0) {
       return {
         success: false,
         error: `Quantité invalide (${item.caisses}) pour l'ouvrier #${item.numero_ouvrier} ${item.nom_ouvrier}. Le nombre de caisses doit être supérieur à 0.`,
+        count: 0,
+        added: [],
+      };
+    }
+    if (
+      item.import_source === 'photo_ocr' &&
+      Math.abs(qty - Math.round(qty * 100) / 100) > 1e-9
+    ) {
+      return {
+        success: false,
+        code: 'INVALID_QUANTITY_PRECISION',
+        error: `Quantité ${item.caisses} non autorisée pour #${item.numero_ouvrier} ${item.nom_ouvrier} (maximum 2 décimales exactes, aucun arrondi silencieux).`,
         count: 0,
         added: [],
       };
@@ -3571,13 +3778,47 @@ export function addRecolteEntries(
 
   const raw = localStorage.getItem(STORAGE_KEYS.RECOLTE);
   const all: RecolteEntry[] = raw ? JSON.parse(raw) : [];
+  const companyEntries = all.filter((r) => r.company_id === companyId);
+
+  // Protection anti-doublon stricte au niveau du stockage local pour les imports carnet photo
+  const incomingSig = entries.find((e) => e.photo_content_signature)?.photo_content_signature;
+  const incomingRawHash = entries.find((e) => e.photo_raw_hash)?.photo_raw_hash;
+  const incomingBatchId = entries.find((e) => e.import_batch_id)?.import_batch_id;
+  if (incomingSig || incomingRawHash || entries.some((e) => Boolean(e.id))) {
+    const existingIds = new Set(companyEntries.map((r) => r.id));
+    const sigShort = incomingSig ? incomingSig.slice(0, 12).toUpperCase() : '';
+    const hasDuplicateById = entries.some((e) => e.id && existingIds.has(e.id));
+    const hasDuplicateBySig = Boolean(
+      incomingSig &&
+        companyEntries.some(
+          (r) =>
+            (r.photo_content_signature && r.photo_content_signature === incomingSig && r.import_batch_id !== incomingBatchId) ||
+            (sigShort && typeof r.notes === 'string' && r.notes.toUpperCase().includes(`[CARNET-SIG:${sigShort}]`) && r.import_batch_id !== incomingBatchId)
+        )
+    );
+    const hasDuplicateByRaw = Boolean(
+      incomingRawHash &&
+        companyEntries.some(
+          (r) => r.photo_raw_hash && r.photo_raw_hash === incomingRawHash && r.import_batch_id !== incomingBatchId
+        )
+    );
+    if (hasDuplicateById || hasDuplicateBySig || hasDuplicateByRaw) {
+      return {
+        success: false,
+        code: 'DUPLICATE_PHOTO_IMPORT',
+        error: 'Doublon détecté : ce carnet de récolte a déjà été enregistré pour cette entreprise.',
+        count: 0,
+        added: [],
+      };
+    }
+  }
 
   const now = new Date().toISOString();
   const addedList: RecolteEntry[] = [];
 
   for (const item of entries) {
     const newEntry: RecolteEntry = {
-      id: `rec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      id: item.id || `rec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       company_id: companyId,
       date: item.date,
       type_operation: item.type_operation || 'RECOLTE',
@@ -3587,12 +3828,19 @@ export function addRecolteEntries(
       ouvrier_id: item.ouvrier_id,
       numero_ouvrier: Number(item.numero_ouvrier),
       nom_ouvrier: item.nom_ouvrier,
-      caisses: Math.round(Number(item.caisses) * 10) / 10,
+      caisses:
+        item.import_source === 'photo_ocr'
+          ? Number(item.caisses)
+          : Math.round(Number(item.caisses) * 10) / 10,
       notes: item.notes?.trim() || undefined,
       created_by_id: author.id,
       created_by_nom: author.nom,
       created_at: now,
       sync_status: 'pending',
+      ...(item.import_source ? { import_source: item.import_source } : {}),
+      ...(item.import_batch_id ? { import_batch_id: item.import_batch_id } : {}),
+      ...(item.photo_content_signature ? { photo_content_signature: item.photo_content_signature } : {}),
+      ...(item.photo_raw_hash ? { photo_raw_hash: item.photo_raw_hash } : {}),
     };
     all.push(newEntry);
     addedList.push(newEntry);
@@ -3678,6 +3926,36 @@ export function deleteRecolteEntry(id: string): { success: boolean; error?: stri
   const companyId = target?.company_id || getActiveCompanyId();
   all = all.filter((r) => r.id !== id);
   safeSetItem(STORAGE_KEYS.RECOLTE, JSON.stringify(all));
+
+  // Si toutes les lignes d'un import photo ont été supprimées par l'Admin, libérer l'entrée du registre local
+  if (target && (target.photo_content_signature || target.import_batch_id || (target.notes && target.notes.includes('[CARNET-')))) {
+    try {
+      const remainingCompany = all.filter((r) => r.company_id === companyId);
+      const regRaw = localStorage.getItem('agripointage_recolte_photo_imports_v1');
+      if (regRaw) {
+        const regList: any[] = JSON.parse(regRaw);
+        const updatedReg = regList.filter((reg) => {
+          if (reg.companyId !== companyId) return true;
+          const matchesTarget =
+            (target.import_batch_id && reg.batchId === target.import_batch_id) ||
+            (target.photo_content_signature && reg.contentSignature === target.photo_content_signature) ||
+            (target.photo_raw_hash && reg.rawFilesHash === target.photo_raw_hash);
+          if (!matchesTarget) return true;
+          const stillReferenced = remainingCompany.some(
+            (r) =>
+              (reg.batchId && r.import_batch_id === reg.batchId) ||
+              (reg.contentSignature && r.photo_content_signature === reg.contentSignature) ||
+              (reg.shortContentHash && typeof r.notes === 'string' && r.notes.toUpperCase().includes(`[CARNET-SIG:${reg.shortContentHash}]`))
+          );
+          return stillReferenced;
+        });
+        localStorage.setItem('agripointage_recolte_photo_imports_v1', JSON.stringify(updatedReg));
+      }
+    } catch {
+      // Ignorer
+    }
+  }
+
   enqueueOutboxOp(OUTBOX_KEYS.RECOLTE, {
     table: 'recolte_entries',
     entityId: id,
@@ -3714,11 +3992,32 @@ export function calculateRecolteStats(entries: RecolteEntry[]): RecolteStats {
 // ------------------------- RÉCONCILIATION MULTI-APPAREILS (TOUS MODULES) -------------------------
 
 const DEFAULT_WORKER_NAME_BY_ID = new Map(DEFAULT_OUVRIERS.map((o) => [o.id, o.nom]));
+const DEFAULT_TACHE_NAME_BY_ID = new Map(DEFAULT_TACHES.map((t) => [t.id, t.nom]));
+const DEFAULT_DOMAINE_NAME_BY_ID = new Map(DEFAULT_DOMAINES.map((d) => [d.id, d.nom]));
+const DEFAULT_SERRE_CODE_BY_ID = new Map(DEFAULT_SERRES.map((s) => [s.id, s.code]));
 
 export function isProvisionalDefaultOuvrier(o: Partial<Ouvrier> | null | undefined): boolean {
   if (!o || !o.id) return false;
   const defaultNom = DEFAULT_WORKER_NAME_BY_ID.get(o.id);
   return Boolean(defaultNom && o.nom === defaultNom);
+}
+
+export function isProvisionalDefaultTache(t: Partial<Tache> | null | undefined): boolean {
+  if (!t || !t.id) return false;
+  const defaultNom = DEFAULT_TACHE_NAME_BY_ID.get(t.id);
+  return Boolean(defaultNom && t.nom === defaultNom);
+}
+
+export function isProvisionalDefaultDomaine(d: Partial<Domaine> | null | undefined): boolean {
+  if (!d || !d.id) return false;
+  const defaultNom = DEFAULT_DOMAINE_NAME_BY_ID.get(d.id);
+  return Boolean(defaultNom && d.nom === defaultNom);
+}
+
+export function isProvisionalDefaultSerre(s: Partial<Serre> | null | undefined): boolean {
+  if (!s || !s.id) return false;
+  const defaultCode = DEFAULT_SERRE_CODE_BY_ID.get(s.id);
+  return Boolean(defaultCode && s.code === defaultCode);
 }
 
 export function reconcileCompaniesFromRemote(remoteCompanies: Company[]): void {
@@ -3734,6 +4033,40 @@ export function reconcileCompaniesFromRemote(remoteCompanies: Company[]): void {
     preserveLocalNotInRemote: true,
   });
   safeSetItem(STORAGE_KEYS.COMPANIES, JSON.stringify(merged));
+  notifyListeners();
+}
+
+export function reconcileDomainesFromRemote(companyId: string, remoteDomaines: Domaine[]): void {
+  if (!Array.isArray(remoteDomaines) || remoteDomaines.length === 0) return;
+  initStorage();
+  const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
+  const allLocal: Domaine[] = raw ? JSON.parse(raw) : [];
+  const otherCompanies = allLocal.filter(
+    (d) => d && (d.company_id ? d.company_id !== companyId : companyId !== DEFAULT_COMPANY.id)
+  );
+  const companyLocal = allLocal
+    .filter((d) => d && (d.company_id ? d.company_id === companyId : companyId === DEFAULT_COMPANY.id))
+    .map((d) => ({ ...d, company_id: d.company_id || companyId }));
+
+  const validRemote = remoteDomaines
+    .filter((d) => d && d.id && (!d.company_id || d.company_id === companyId))
+    .map((d) => ({ ...d, company_id: d.company_id || companyId }));
+
+  if (validRemote.length === 0) return;
+
+  const mergedCompany = mergeCollectionWithConflictLog<Domaine>({
+    table: 'domaines',
+    queueKey: OUTBOX_KEYS.REFERENTIELS,
+    localItems: companyLocal,
+    remoteItems: validRemote,
+    getId: (d) => d.id,
+    getCompanyId: (d) => d.company_id,
+    scopedCompanyId: companyId,
+    preserveLocalNotInRemote: true,
+    isProvisionalLocal: isProvisionalDefaultDomaine,
+  }).sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
+
+  safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify([...otherCompanies, ...mergedCompany]));
   notifyListeners();
 }
 
@@ -3778,9 +4111,11 @@ export function reconcileTachesFromRemote(companyId: string, remoteTaches: Tache
     getCompanyId: (t) => t.company_id,
     scopedCompanyId: companyId,
     preserveLocalNotInRemote: true,
+    isProvisionalLocal: isProvisionalDefaultTache,
   });
 
   safeSetItem(STORAGE_KEYS.TACHES, JSON.stringify([...otherCompanies, ...mergedCompany]));
+  markRemoteHydrated('taches', companyId);
   notifyListeners();
 }
 
@@ -3972,6 +4307,8 @@ export async function syncRecolteWithServer(
   syncedCount: number;
   receivedCount: number;
   error?: string;
+  statusCode?: number;
+  code?: string;
 }> {
   if (!options?.ignoreNavigatorOnline && typeof navigator !== 'undefined' && !navigator.onLine) {
     return { success: false, syncedCount: 0, receivedCount: 0, error: 'Hors connexion' };
@@ -4017,26 +4354,49 @@ export async function syncRecolteWithServer(
     });
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => 'Serveur indisponible');
+      const rawText = await response.text().catch(() => '');
+      let errJson: any = null;
+      try {
+        errJson = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        errJson = null;
+      }
+      const errMessage = errJson?.error || rawText || 'Serveur indisponible';
+      // Règle stricte : conserver les opérations dans l'outbox et ne jamais supprimer les anciennes données
       markOutboxOpsFailed(
         OUTBOX_KEYS.RECOLTE,
         scopedOps.map((o) => o.opId),
-        `HTTP ${response.status}: ${errText}`
+        `HTTP ${response.status}: ${errMessage}`
       );
-      return { success: false, syncedCount: 0, receivedCount: 0, error: 'Serveur indisponible' };
+      return {
+        success: false,
+        syncedCount: 0,
+        receivedCount: 0,
+        error: errMessage,
+        statusCode: response.status,
+        code: errJson?.code,
+      };
     }
 
     const result = await response.json();
     if (!result.success) {
+      // Conserver les opérations en attente jusqu'à confirmation explicite du serveur
       markOutboxOpsFailed(
         OUTBOX_KEYS.RECOLTE,
         scopedOps.map((o) => o.opId),
         result.error || 'Sync refusée'
       );
-      return { success: false, syncedCount: 0, receivedCount: 0, error: result.error };
+      return {
+        success: false,
+        syncedCount: 0,
+        receivedCount: 0,
+        error: result.error,
+        statusCode: response.status,
+        code: result.code,
+      };
     }
 
-    // Défilement atomique uniquement des opérations confirmées par opId (ne perd aucun ajout en cours de vol)
+    // Défilement atomique uniquement des opérations explicitement confirmées par le serveur
     dequeueOutboxOpsById(
       OUTBOX_KEYS.RECOLTE,
       scopedOps.map((o) => o.opId)
@@ -4072,4 +4432,462 @@ export async function syncRecolteWithServer(
     markOutboxOpsFailed(OUTBOX_KEYS.RECOLTE, allOps.map((o) => o.opId), msg);
     return { success: false, syncedCount: 0, receivedCount: 0, error: msg };
   }
+}
+
+// ------------------------- MODULE CAPORAL CONTRACTUEL (MULTI-DOMAINES & POINTAGE SIMULTANÉ) -------------------------
+
+export function getOuvrierDomaineAffectations(
+  companyId: string,
+  ouvrierId?: string
+): OuvrierDomaineAffectation[] {
+  initStorage();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS);
+    const all: OuvrierDomaineAffectation[] = raw ? JSON.parse(raw) : [];
+    return all
+      .filter((a) => {
+        if (!a || a.company_id !== companyId || a.actif === false) return false;
+        if (ouvrierId && a.ouvrier_id !== ouvrierId) return false;
+        return true;
+      })
+      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  } catch {
+    return [];
+  }
+}
+
+export function saveOuvrierDomaineAffectation(
+  companyId: string,
+  data: {
+    id?: string;
+    ouvrier_id: string;
+    numero_ouvrier?: number;
+    domaine_id: string;
+    serre_id?: string | null;
+    serre_nom?: string | null;
+    serre_ids?: string[];
+    serre_noms?: string[];
+    serres_ids?: string[];
+    serres_noms?: string[];
+    tache_id?: string | null;
+    tache_code?: string | null;
+    tache_nom?: string | null;
+    prix_convenu?: number | null;
+    prix?: number | null;
+    actif?: boolean;
+    source?: 'manual' | 'excel_import';
+    created_by_id?: string | null;
+    created_by_nom?: string | null;
+  }
+): { success: boolean; affectation?: OuvrierDomaineAffectation; error?: string } {
+  initStorage();
+  const ouvrier = getOuvriers(companyId).find((o) => o.id === data.ouvrier_id);
+  if (!ouvrier) {
+    return { success: false, error: 'Ouvrier introuvable dans cette société.' };
+  }
+  if (!data.domaine_id || !data.domaine_id.trim()) {
+    return { success: false, error: 'Le domaine de travail (DT) est obligatoire.' };
+  }
+
+  const rawPrix = data.prix_convenu !== undefined ? data.prix_convenu : data.prix;
+  const prixClean =
+    rawPrix !== undefined && rawPrix !== null && String(rawPrix).trim() !== ''
+      ? Math.round(Number(rawPrix) * 100) / 100
+      : null;
+  if (prixClean !== null && (!Number.isFinite(prixClean) || prixClean < 0)) {
+    return { success: false, error: 'Le prix doit être un nombre positif ou nul.' };
+  }
+
+  const raw = localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS);
+  const all: OuvrierDomaineAffectation[] = raw ? JSON.parse(raw) : [];
+  const nowIso = new Date().toISOString();
+
+  const resolvedSerreIds = Array.isArray(data.serre_ids)
+    ? data.serre_ids
+    : Array.isArray(data.serres_ids)
+      ? data.serres_ids
+      : data.serre_id?.trim()
+        ? [data.serre_id.trim()]
+        : [];
+  const resolvedSerreNoms = Array.isArray(data.serre_noms)
+    ? data.serre_noms
+    : Array.isArray(data.serres_noms)
+      ? data.serres_noms
+      : data.serre_nom?.trim()
+        ? [data.serre_nom.trim()]
+        : [];
+
+  const serreIdClean = data.serre_id?.trim() || (resolvedSerreIds.length > 0 ? resolvedSerreIds.join(',') : null);
+  const serreNomClean = data.serre_nom?.trim() || (resolvedSerreNoms.length > 0 ? resolvedSerreNoms.join('+') : null);
+  const tacheIdClean = data.tache_id?.trim() || null;
+
+  // Vérifier si on met à jour par ID ou une affectation existante identique (worker + domaine + tache + serre)
+  let existingIdx = data.id ? all.findIndex((a) => a.id === data.id && a.company_id === companyId) : -1;
+  if (existingIdx === -1) {
+    existingIdx = all.findIndex(
+      (a) =>
+        a.company_id === companyId &&
+        a.ouvrier_id === data.ouvrier_id &&
+        a.domaine_id === data.domaine_id &&
+        (a.tache_id || null) === tacheIdClean &&
+        (a.serre_id || null) === serreIdClean &&
+        a.actif !== false
+    );
+  }
+
+  const targetId =
+    existingIdx >= 0
+      ? all[existingIdx].id
+      : data.id || `oda_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+  const saved: OuvrierDomaineAffectation = {
+    id: targetId,
+    company_id: companyId,
+    ouvrier_id: ouvrier.id,
+    numero_ouvrier: Number(data.numero_ouvrier || ouvrier.numero),
+    nom_ouvrier: ouvrier.nom,
+    domaine_id: data.domaine_id.trim(),
+    serre_id: serreIdClean,
+    serre_nom: serreNomClean,
+    serre_ids: resolvedSerreIds,
+    serre_noms: resolvedSerreNoms,
+    serres_ids: resolvedSerreIds,
+    serres_noms: resolvedSerreNoms,
+    tache_id: tacheIdClean,
+    tache_code: data.tache_code?.trim() || null,
+    tache_nom: data.tache_nom?.trim() || null,
+    prix_convenu: prixClean,
+    prix: prixClean,
+    source: data.source || (existingIdx >= 0 ? all[existingIdx].source : 'manual') || 'manual',
+    actif: data.actif !== false,
+    created_by_id: data.created_by_id ?? (existingIdx >= 0 ? all[existingIdx].created_by_id : null),
+    created_by_nom: data.created_by_nom ?? (existingIdx >= 0 ? all[existingIdx].created_by_nom : null),
+    created_at: existingIdx >= 0 ? all[existingIdx].created_at : nowIso,
+    updated_at: nowIso,
+  };
+
+  if (existingIdx >= 0) {
+    all[existingIdx] = saved;
+  } else {
+    all.push(saved);
+  }
+
+  safeSetItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, JSON.stringify(all));
+  addToPointageSyncQueue('ouvrier_domaine_affectations', saved, 'upsert');
+  notifyListeners();
+  return { success: true, affectation: saved };
+}
+
+export function deleteOuvrierDomaineAffectation(
+  companyId: string,
+  id: string
+): { success: boolean } {
+  initStorage();
+  const raw = localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS);
+  const all: OuvrierDomaineAffectation[] = raw ? JSON.parse(raw) : [];
+  const target = all.find((a) => a.id === id && a.company_id === companyId);
+  if (!target) return { success: false };
+
+  // Suppression uniquement de l'affectation configurée (ne touche JAMAIS aux pointages historiques)
+  const remaining = all.filter((a) => !(a.id === id && a.company_id === companyId));
+  safeSetItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, JSON.stringify(remaining));
+  addToPointageSyncQueue('ouvrier_domaine_affectations', { id, company_id: companyId }, 'delete');
+  notifyListeners();
+  return { success: true };
+}
+
+export function reconcileOuvrierDomaineAffectationsFromRemote(
+  companyId: string,
+  remoteRows: OuvrierDomaineAffectation[]
+): void {
+  if (!Array.isArray(remoteRows) || remoteRows.length === 0) return;
+  initStorage();
+  const raw = localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS);
+  const allLocal: OuvrierDomaineAffectation[] = raw ? JSON.parse(raw) : [];
+  const otherCompanies = allLocal.filter((a) => a.company_id !== companyId);
+  const companyLocal = allLocal.filter((a) => a.company_id === companyId);
+
+  const mergedCompany = mergeCollectionWithConflictLog<OuvrierDomaineAffectation>({
+    table: 'ouvrier_domaine_affectations',
+    queueKey: OUTBOX_KEYS.POINTAGE,
+    localItems: companyLocal,
+    remoteItems: remoteRows
+      .filter((r) => !r.company_id || r.company_id === companyId)
+      .map((r) => ({ ...r, company_id: r.company_id || companyId })),
+    getId: (a) => a.id,
+    getCompanyId: (a) => a.company_id,
+    scopedCompanyId: companyId,
+    preserveLocalNotInRemote: true,
+  });
+
+  safeSetItem(
+    STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS,
+    JSON.stringify([...otherCompanies, ...mergedCompany])
+  );
+  notifyListeners();
+}
+
+export function getNextAvailableOuvrierNumero(companyId: string): number {
+  const existing = getOuvriers(companyId);
+  const maxNum = existing.reduce((max, o) => Math.max(max, Number(o.numero) || 0), 0);
+  return maxNum + 1;
+}
+
+export function addCaporalContractuelOuvrier(
+  companyId: string,
+  data: { nom: string; numero?: number; telephone?: string; notes?: string }
+): SaveOuvrierResult {
+  initStorage();
+  const nomClean = data.nom.trim();
+  if (!nomClean) {
+    return { success: false, error: "Le nom complet de l'ouvrier est obligatoire." };
+  }
+  const numeroToUse =
+    data.numero && Number(data.numero) > 0
+      ? Number(data.numero)
+      : getNextAvailableOuvrierNumero(companyId);
+
+  return saveOuvrier(companyId, {
+    numero: numeroToUse,
+    nom: nomClean,
+    actif: true,
+    telephone: data.telephone,
+  });
+}
+
+export interface BatchSimultaneousPointageWorkerInput {
+  ouvrierId: string;
+  prixOverride?: number | null;
+}
+
+export interface BatchSimultaneousPointageResult {
+  success: boolean;
+  createdCount: number;
+  affectationsAddedCount: number;
+  skippedCount: number;
+  pointages: Pointage[];
+  affectations: AffectationTache[];
+  skippedDetails: Array<{ ouvrierId: string; nom: string; reason: string }>;
+  error?: string;
+}
+
+/**
+ * Pointage simultané de plusieurs ouvriers pour le Caporal Contractuel :
+ * - Autorise un même ouvrier à être pointé dans PLUSIEURS domaines (D002, D003...) le même jour
+ * - Préserve individuellement : ouvrier_id, numero_ouvrier (OuvrierID), date, DT, serre, tache, prix
+ * - Évite les doublons exacts (même ouvrier + date + DT + tâche + serre)
+ */
+export function batchSimultaneousPointage(
+  companyId: string,
+  params: {
+    date: string;
+    domaineId: string;
+    serreIds?: string[];
+    serreNoms?: string[];
+    tacheId?: string | null;
+    prix?: number | null;
+    workers: BatchSimultaneousPointageWorkerInput[];
+    author?: { id?: string | null; nom?: string | null; role?: string | null };
+  }
+): BatchSimultaneousPointageResult {
+  initStorage();
+  const { date, domaineId, serreIds = [], serreNoms = [], tacheId = null, prix = null, workers, author } = params;
+
+  if (!date || !domaineId) {
+    return {
+      success: false,
+      createdCount: 0,
+      affectationsAddedCount: 0,
+      skippedCount: 0,
+      pointages: [],
+      affectations: [],
+      skippedDetails: [],
+      error: 'La date et le domaine (DT) sont obligatoires.',
+    };
+  }
+  if (!Array.isArray(workers) || workers.length === 0) {
+    return {
+      success: false,
+      createdCount: 0,
+      affectationsAddedCount: 0,
+      skippedCount: 0,
+      pointages: [],
+      affectations: [],
+      skippedDetails: [],
+      error: 'Veuillez sélectionner au moins un ouvrier.',
+    };
+  }
+
+  const activeWorkers = getActiveOuvriers(companyId);
+  const workerMap = new Map(activeWorkers.map((o) => [o.id, o]));
+
+  const serreIdValue = serreIds.length > 0 ? serreIds.join(',') : null;
+  const serreNomValue = serreNoms.length > 0 ? serreNoms.join('+') : null;
+
+  const allPtgsRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
+  const allPtgs: Pointage[] = allPtgsRaw ? JSON.parse(allPtgsRaw) : [];
+
+  const allAffsRaw = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
+  const allAffs: AffectationTache[] = allAffsRaw ? JSON.parse(allAffsRaw) : [];
+
+  const createdPtgs: Pointage[] = [];
+  const createdAffs: AffectationTache[] = [];
+  const skippedDetails: Array<{ ouvrierId: string; nom: string; reason: string }> = [];
+
+  const now = new Date();
+  const heure = now.toLocaleTimeString('fr-FR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  // Dédoublonnage de la sélection reçue
+  const uniqueWorkers: BatchSimultaneousPointageWorkerInput[] = [];
+  const seenWorkerIds = new Set<string>();
+  for (const w of workers) {
+    if (w?.ouvrierId && !seenWorkerIds.has(w.ouvrierId)) {
+      seenWorkerIds.add(w.ouvrierId);
+      uniqueWorkers.push(w);
+    }
+  }
+
+  for (let i = 0; i < uniqueWorkers.length; i++) {
+    const input = uniqueWorkers[i];
+    const ouvrier = workerMap.get(input.ouvrierId);
+    if (!ouvrier) {
+      skippedDetails.push({
+        ouvrierId: input.ouvrierId,
+        nom: input.ouvrierId,
+        reason: 'Ouvrier introuvable ou inactif.',
+      });
+      continue;
+    }
+
+    const rawPrix = input.prixOverride !== undefined ? input.prixOverride : prix;
+    const workerPrix =
+      rawPrix !== undefined && rawPrix !== null && Number.isFinite(Number(rawPrix))
+        ? Math.round(Number(rawPrix) * 100) / 100
+        : null;
+
+    const existingDomPtg = allPtgs.find(
+      (p) =>
+        p.company_id === companyId &&
+        p.date === date &&
+        p.ouvrier_id === ouvrier.id &&
+        (p.domaine_id || getDefaultDomaineId()) === domaineId
+    );
+
+    const ts = now.getTime() + i;
+
+    if (!existingDomPtg) {
+      const newPtg: Pointage = {
+        id: `ptg_${ts}_${Math.random().toString(36).substring(2, 6)}`,
+        company_id: companyId,
+        ouvrier_id: ouvrier.id,
+        numero_ouvrier: ouvrier.numero,
+        date,
+        present: true,
+        tache_id: tacheId,
+        domaine_id: domaineId,
+        serre_id: serreIdValue,
+        serre_nom: serreNomValue,
+        heure,
+        timestamp: ts,
+        prix: workerPrix,
+        tarif_excep: workerPrix,
+        remuneration: workerPrix,
+        created_by_id: author?.id || null,
+        created_by_nom: author?.nom || null,
+        created_by_role: author?.role || 'caporal_contractuel',
+        source_role: author?.role || 'caporal_contractuel',
+      };
+      allPtgs.push(newPtg);
+      addToPointageSyncQueue('pointages', newPtg, 'upsert');
+      createdPtgs.push(newPtg);
+    } else if (existingDomPtg.present === false) {
+      existingDomPtg.present = true;
+      existingDomPtg.domaine_id = domaineId;
+      existingDomPtg.tache_id = tacheId || existingDomPtg.tache_id || null;
+      existingDomPtg.serre_id = serreIdValue;
+      existingDomPtg.serre_nom = serreNomValue;
+      existingDomPtg.heure = heure;
+      existingDomPtg.timestamp = ts;
+      if (workerPrix !== null) {
+        existingDomPtg.prix = workerPrix;
+        existingDomPtg.tarif_excep = workerPrix;
+        existingDomPtg.remuneration = workerPrix;
+      }
+      addToPointageSyncQueue('pointages', existingDomPtg, 'upsert');
+      createdPtgs.push(existingDomPtg);
+    } else if (!tacheId) {
+      skippedDetails.push({
+        ouvrierId: ouvrier.id,
+        nom: ouvrier.nom,
+        reason: `Déjà pointé sur ce domaine le ${date}.`,
+      });
+      continue;
+    }
+
+    if (tacheId) {
+      const duplicateAff = allAffs.find(
+        (a) =>
+          a.company_id === companyId &&
+          a.date === date &&
+          a.ouvrier_id === ouvrier.id &&
+          (a.domaine_id || getDefaultDomaineId()) === domaineId &&
+          a.tache_id === tacheId &&
+          (a.serre_id || null) === serreIdValue
+      );
+
+      if (duplicateAff) {
+        if (existingDomPtg && existingDomPtg.present !== false) {
+          skippedDetails.push({
+            ouvrierId: ouvrier.id,
+            nom: ouvrier.nom,
+            reason: 'Même domaine, tâche et serre déjà enregistrés aujourd’hui.',
+          });
+        }
+        continue;
+      }
+
+      const newAff: AffectationTache = {
+        id: `aff_${ts}_${Math.random().toString(36).substring(2, 6)}`,
+        company_id: companyId,
+        ouvrier_id: ouvrier.id,
+        numero_ouvrier: ouvrier.numero,
+        tache_id: tacheId,
+        domaine_id: domaineId,
+        serre_id: serreIdValue,
+        serre_nom: serreNomValue,
+        serres_ids: serreIds,
+        serres_noms: serreNoms,
+        date,
+        timestamp: ts,
+        prix: workerPrix,
+        tarif_excep: workerPrix,
+        remuneration: workerPrix,
+        created_by_id: author?.id || null,
+        created_by_nom: author?.nom || null,
+        created_by_role: author?.role || 'caporal_contractuel',
+        source_role: author?.role || 'caporal_contractuel',
+      };
+      allAffs.push(newAff);
+      addToPointageSyncQueue('affectations', newAff, 'upsert');
+      createdAffs.push(newAff);
+    }
+  }
+
+  safeSetItem(STORAGE_KEYS.POINTAGES, JSON.stringify(allPtgs));
+  safeSetItem(STORAGE_KEYS.AFFECTATIONS, JSON.stringify(allAffs));
+  notifyListeners();
+
+  return {
+    success: createdPtgs.length > 0 || createdAffs.length > 0,
+    createdCount: createdPtgs.length,
+    affectationsAddedCount: createdAffs.length,
+    skippedCount: skippedDetails.length,
+    pointages: createdPtgs,
+    affectations: createdAffs,
+    skippedDetails,
+  };
 }

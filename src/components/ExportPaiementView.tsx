@@ -473,7 +473,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
 
   const mergedDomaines = useMemo<Domaine[]>(() => {
     const map = new Map<string, Domaine>();
-    [...(domaines || []), ...(storage.getDomaines() || []), ...remoteDomaines].forEach((d: any) => {
+    [...(domaines || []), ...(storage.getDomaines(companyId) || []), ...remoteDomaines].forEach((d: any) => {
       if (d?.id && (!d.company_id || d.company_id === companyId)) map.set(d.id, d);
     });
     return Array.from(map.values()).sort((a, b) => (a.ordre || 0) - (b.ordre || 0));

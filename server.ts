@@ -13,6 +13,8 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import { extractRecolteNotebookFromImages, RecolteOcrServiceError } from './server/recolteOcrService';
+import { computeNotebookContentSignature, getShortImportHash } from './src/utils/recoltePhotoOcr';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,7 +82,9 @@ const PORT = resolveServerPort();
 
 const STATIC_ADMIN_DEV_TOKENS = new Set(['dev_admin_token']);
 const STATIC_CAPORAL_DEV_TOKENS = new Set(['dev_caporal_token', 'usr_caporal_brahim']);
-const STATIC_CONTRACTUEL_DEV_TOKENS = new Set(['dev_contractuel_token']);
+const STATIC_CONTRACTUEL_DEV_TOKENS = new Set(['dev_contractuel_token', 'dev_caporal_contractuel_token']);
+const STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS = new Set(['dev_caporal_contractuel_v2_token']);
+const STATIC_LECTEUR_DEV_TOKENS = new Set(['dev_lecteur_token']);
 
 function isDevTokensEnabled(): boolean {
   return process.env.NODE_ENV !== 'production' && process.env.ALLOW_DEV_TOKENS === 'true';
@@ -91,7 +95,7 @@ function isThreePartJwt(token: string): boolean {
   return parts.length === 3 && parts.every((part) => part.length > 0);
 }
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 // Emplacement du fichier de persistance du serveur
 const DATA_DIR = path.join(__dirname, 'data');
@@ -106,10 +110,11 @@ interface ServerDB {
   }>;
   users: Array<{
     id: string;
+    company_id?: string;
     username: string;
     nom: string;
-    role: 'admin' | 'caporal' | 'caporal_contractuelles';
-    module_attribue?: 'recolte' | 'contractuelles' | 'all';
+    role: 'admin' | 'caporal' | 'caporal_contractuelles' | 'caporal_contractuel' | 'lecteur';
+    module_attribue?: 'recolte' | 'contractuelles' | 'caporal_contractuel' | 'all';
     domaines_autorises?: string[];
     serres_autorisees?: string[];
     passwordHash: string;
@@ -136,7 +141,13 @@ interface ServerDB {
     telephone?: string;
     notes?: string;
     createdAt?: string;
+    updated_at?: string;
   }>;
+  taches?: Array<any>;
+  domaines?: Array<any>;
+  pointages?: Array<any>;
+  affectations?: Array<any>;
+  ouvrier_domaine_affectations?: Array<any>;
   recoltes: Array<{
     id: string;
     company_id: string;
@@ -155,6 +166,28 @@ interface ServerDB {
     updated_by_id?: string;
     type_operation?: 'RECOLTE' | 'CHARGEMENT' | 'DECHARGEMENT';
     domaine_id?: string;
+    import_source?: 'manual' | 'photo_ocr';
+    import_batch_id?: string;
+    photo_content_signature?: string;
+    photo_raw_hash?: string;
+  }>;
+  recolte_photo_imports?: Array<{
+    id: string;
+    company_id: string;
+    content_signature: string;
+    raw_files_hash?: string;
+    date: string;
+    domaine_id?: string;
+    type_operation?: string;
+    total_caisses: number;
+    workers_count: number;
+    entries_count: number;
+    entry_ids: string[];
+    imported_by_id: string;
+    imported_by_nom: string;
+    status: 'COMMITTED' | 'VOIDED';
+    created_at: string;
+    voided_at?: string;
   }>;
   stock_produits?: Array<{
     id: string;
@@ -481,44 +514,103 @@ app.get('/api/debug-supabase', async (req: Request, res: Response) => {
   }
 });
 
-// Création sécurisée d'utilisateur Caporal
+// Création sécurisée d'utilisateur / Caporal
 app.post('/api/create-caporal', async (req: Request, res: Response) => {
   const auth = await authenticateAdmin(req);
   if (!auth.authenticated || !auth.admin) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
 
-  if (!supabaseAdmin) {
-    return res.status(503).json({ success: false, error: 'Serveur non configuré pour Supabase Admin.' });
-  }
-
   try {
     const adminProfile = { company_id: auth.admin.company_id };
-    const { username, nom, password, module_attribue, domaines_autorises, serres_autorisees } = req.body;
+    const {
+      username,
+      nom,
+      password,
+      role: requestedRole,
+      telephone,
+      module_attribue,
+      domaines_autorises,
+      serres_autorisees,
+    } = req.body;
 
     // Validation simple
     if (!username || !nom || !password) {
       return res.status(400).json({ success: false, error: 'Données incomplètes.' });
     }
 
-    const assignedModule = module_attribue === 'contractuelles' ? 'contractuelles' : 'recolte';
-    const assignedRole = assignedModule === 'contractuelles' ? 'caporal_contractuelles' : 'caporal';
+    const cleanUsername = String(username).trim().toLowerCase();
+    const allowedRoles = new Set([
+      'caporal',
+      'caporal_contractuelles',
+      'caporal_contractuel',
+      'lecteur',
+      'admin',
+    ]);
+    let assignedRole: 'admin' | 'caporal' | 'caporal_contractuelles' | 'caporal_contractuel' | 'lecteur' =
+      allowedRoles.has(requestedRole)
+        ? requestedRole
+        : module_attribue === 'caporal_contractuel'
+          ? 'caporal_contractuel'
+          : module_attribue === 'contractuelles'
+            ? 'caporal_contractuelles'
+            : 'caporal';
 
-    // 3. Création utilisateur Auth (société de l'admin)
-    const email = `${username.toLowerCase()}@agripointage.local`;
+    const assignedModule: 'recolte' | 'contractuelles' | 'caporal_contractuel' | 'all' =
+      assignedRole === 'caporal_contractuel'
+        ? 'caporal_contractuel'
+        : assignedRole === 'caporal_contractuelles'
+          ? 'contractuelles'
+          : assignedRole === 'caporal'
+            ? 'recolte'
+            : 'all';
+
+    if (!supabaseAdmin) {
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(503).json({ success: false, error: 'Serveur non configuré pour Supabase Admin.' });
+      }
+      // Fallback local en environnement de développement sans service_role
+      const db = readDB();
+      if (!db.users) db.users = [];
+      if (db.users.some((u: any) => u.username.toLowerCase() === cleanUsername && (!u.company_id || u.company_id === adminProfile.company_id))) {
+        return res.status(409).json({ success: false, error: 'Un compte avec cet identifiant existe déjà.' });
+      }
+      const newLocalUser = {
+        id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        company_id: adminProfile.company_id,
+        username: cleanUsername,
+        nom: String(nom).trim(),
+        role: assignedRole,
+        module_attribue: assignedModule,
+        domaines_autorises: domaines_autorises || [],
+        serres_autorisees: serres_autorisees || [],
+        passwordHash: '',
+        salt: '',
+        actif: true,
+        telephone: telephone ? String(telephone).trim() : undefined,
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(newLocalUser);
+      writeDB(db);
+      const { passwordHash: _ph, salt: _s, ...safeLocal } = newLocalUser;
+      return res.json({ success: true, user: safeLocal });
+    }
+
+    // 3. Création utilisateur Auth (société de l'admin uniquement)
+    const email = cleanUsername.includes('@') ? cleanUsername : `${cleanUsername}@agripointage.local`;
     const { data: authData, error: createError } = await supabaseAdmin.auth.admin.createUser({
       email,
       password,
       email_confirm: true,
       user_metadata: {
-        username,
-        nom,
+        username: cleanUsername,
+        nom: String(nom).trim(),
         role: assignedRole,
         module_attribue: assignedModule,
         domaines_autorises: domaines_autorises || [],
         serres_autorisees: serres_autorisees || [],
         company_id: adminProfile.company_id,
-      }
+      },
     });
 
     if (createError) {
@@ -530,8 +622,8 @@ app.post('/api/create-caporal', async (req: Request, res: Response) => {
     // 4. Création profile dans public
     const profilePayload: any = {
       id: authData.user.id,
-      username,
-      nom,
+      username: cleanUsername,
+      nom: String(nom).trim(),
       role: assignedRole,
       company_id: adminProfile.company_id,
       actif: true,
@@ -546,13 +638,12 @@ app.post('/api/create-caporal', async (req: Request, res: Response) => {
 
     if (profileInsertError) {
       console.error('API Error /api/create-caporal: Profile creation failed (trying fallback without extra columns):', profileInsertError);
-      // Fallback avec colonnes standard si les colonnes module_attribue n'ont pas encore été créées
       const { error: fallbackErr } = await supabaseAdmin
         .from('profiles')
         .insert({
           id: authData.user.id,
-          username,
-          nom,
+          username: cleanUsername,
+          nom: String(nom).trim(),
           role: assignedRole,
           company_id: adminProfile.company_id,
           actif: true,
@@ -570,8 +661,9 @@ app.post('/api/create-caporal', async (req: Request, res: Response) => {
     if (!db.users) db.users = [];
     db.users.push({
       id: authData.user.id,
-      username,
-      nom,
+      company_id: adminProfile.company_id,
+      username: cleanUsername,
+      nom: String(nom).trim(),
       role: assignedRole,
       module_attribue: assignedModule,
       domaines_autorises: domaines_autorises || [],
@@ -579,6 +671,7 @@ app.post('/api/create-caporal', async (req: Request, res: Response) => {
       passwordHash: '',
       salt: '',
       actif: true,
+      telephone: telephone ? String(telephone).trim() : undefined,
       createdAt: new Date().toISOString(),
     });
     writeDB(db);
@@ -614,7 +707,712 @@ app.get('/api/debug-config', async (req: Request, res: Response) => {
 });
 
 
-const RECOLTE_OPTIONAL_COLUMNS = ['updated_at', 'updated_by_id', 'type_operation', 'domaine_id'];
+const RECOLTE_OPTIONAL_COLUMNS = [
+  'updated_at',
+  'updated_by_id',
+  'type_operation',
+  'domaine_id',
+  'import_source',
+  'import_batch_id',
+  'photo_content_signature',
+  'photo_raw_hash',
+];
+
+// File d'exécution sérialisée par entreprise pour garantir l'atomicité des imports photo
+// même en cas d'appels simultanés ou avant application manuelle du SQL RPC PostgreSQL
+const companyPhotoImportQueues = new Map<string, Promise<unknown>>();
+
+function withCompanyPhotoImportLock<T>(companyId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = companyPhotoImportQueues.get(companyId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  companyPhotoImportQueues.set(
+    companyId,
+    next.catch(() => undefined)
+  );
+  return next;
+}
+
+function isPhotoImportEntry(entry: any): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.import_source === 'photo_ocr') return true;
+  if (entry.photo_content_signature || entry.import_batch_id || entry.photo_raw_hash) return true;
+  if (typeof entry.id === 'string' && entry.id.startsWith('rec_ph_')) return true;
+  if (typeof entry.notes === 'string' && /\[CARNET-(SIG|RAW|PHOTO):/i.test(entry.notes)) return true;
+  return false;
+}
+
+function extractNoteTag(notes: any, prefix: string): string {
+  if (typeof notes !== 'string') return '';
+  const m = notes.match(new RegExp(`\\[${prefix}:([A-Za-z0-9]+)\\]`, 'i'));
+  return m?.[1]?.toUpperCase() || '';
+}
+
+class PhotoImportHttpError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+function isProductionMultiInstanceEnv(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+function isValidCalendarIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map((v) => parseInt(v, 10));
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function isHistoricalSerreAllowedInDomaine(
+  serreDomaineId: string | null | undefined,
+  batchDomaineId: string
+): boolean {
+  const sDom = String(serreDomaineId || '').trim().toLowerCase();
+  const bDom = String(batchDomaineId || '').trim().toLowerCase();
+  if (!bDom) return true;
+  if (!sDom) {
+    // Historique schema.sql/recolte_db.json : serres sans domaine_id explicite tolérées uniquement sous dom_d2
+    return bDom === 'dom_d2' || bDom === 'd2';
+  }
+  return sDom === bDom || `dom_${sDom}` === bDom || sDom === `dom_${bDom}`;
+}
+
+async function commitPhotoImportBatchAtomic(params: {
+  dbClient: any;
+  companyId: string;
+  admin: { id: string; nom: string };
+  batchId: string;
+  entries: any[];
+}): Promise<{
+  status: 'COMMITTED' | 'IDEMPOTENT_RETRY' | 'DUPLICATE_CONFLICT';
+  error?: string;
+  matchType?: string;
+  existingDate?: string;
+  existingTotalCaisses?: number;
+  savedEntries?: any[];
+}> {
+  const { dbClient, companyId, admin, batchId, entries } = params;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new PhotoImportHttpError(400, 'EMPTY_ENTRIES', 'Lot d\'import photo vide.');
+  }
+
+  const first = entries[0] || {};
+  const batchDate = String(first.date || '').trim().slice(0, 10);
+  const batchDomaineId = String(first.domaine_id || '').trim() || 'dom_d2';
+  const batchOpTypeRaw = String(first.type_operation || 'RECOLTE').trim().toUpperCase();
+
+  if (!isValidCalendarIsoDate(batchDate)) {
+    throw new PhotoImportHttpError(400, 'INVALID_DATE', 'Date de récolte invalide dans le lot photo.');
+  }
+
+  if (
+    batchOpTypeRaw !== 'RECOLTE' &&
+    batchOpTypeRaw !== 'CHARGEMENT' &&
+    batchOpTypeRaw !== 'DECHARGEMENT'
+  ) {
+    throw new PhotoImportHttpError(
+      400,
+      'INVALID_OPERATION_TYPE',
+      `Type d'opération invalide dans le lot photo ("${batchOpTypeRaw}").`
+    );
+  }
+  const batchOpType = batchOpTypeRaw as 'RECOLTE' | 'CHARGEMENT' | 'DECHARGEMENT';
+  const rawHash = String(first.photo_raw_hash || '').trim();
+
+  // Contrôle strict de cohérence lot <-> chaque entrée AVANT calcul de signature ou appel RPC
+  const seenEntryIds = new Set<string>();
+  const seenCellKeys = new Set<string>();
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') {
+      throw new PhotoImportHttpError(400, 'INVALID_ENTRY', 'Structure d\'entrée invalide dans le lot photo.');
+    }
+    const entryId = String(e.id || '').trim();
+    const ouvrierId = String(e.ouvrier_id || '').trim();
+    const serreId = String(e.serre_id || '').trim();
+    const qty = Number(e.caisses);
+
+    if (!entryId || !ouvrierId || !serreId || !Number.isFinite(qty) || qty <= 0 || qty > 100000) {
+      throw new PhotoImportHttpError(
+        400,
+        'INVALID_ENTRY',
+        'Chaque entrée du carnet photo doit contenir un identifiant, un ouvrier, une serre et une quantité > 0.'
+      );
+    }
+
+    if (Math.abs(qty - Math.round(qty * 100) / 100) > 1e-9) {
+      throw new PhotoImportHttpError(
+        400,
+        'INVALID_QUANTITY_PRECISION',
+        `Quantité ${e.caisses} non autorisée pour l'entrée "${entryId}" : maximum 2 décimales exactes, aucun arrondi silencieux.`
+      );
+    }
+
+    if (seenEntryIds.has(entryId)) {
+      throw new PhotoImportHttpError(
+        400,
+        'DUPLICATE_ENTRY_ID_IN_PAYLOAD',
+        `Identifiant d'entrée en double dans le lot ("${entryId}").`
+      );
+    }
+    seenEntryIds.add(entryId);
+
+    const rawEntryDate = String(e.date || '').trim();
+    if (rawEntryDate) {
+      const entryDate = rawEntryDate.slice(0, 10);
+      if (!isValidCalendarIsoDate(entryDate) || entryDate !== batchDate) {
+        throw new PhotoImportHttpError(
+          400,
+          'ENTRY_DATE_MISMATCH',
+          `Date incohérente sur l'entrée "${entryId}" : "${entryDate}" vs lot "${batchDate}".`
+        );
+      }
+    }
+
+    const rawEntryOp = String(e.type_operation || '').trim().toUpperCase();
+    if (rawEntryOp && rawEntryOp !== batchOpType) {
+      throw new PhotoImportHttpError(
+        400,
+        'ENTRY_OPERATION_MISMATCH',
+        `Opération incohérente sur l'entrée "${entryId}" : "${rawEntryOp}" vs lot "${batchOpType}".`
+      );
+    }
+
+    const rawEntryDomaine =
+      e.domaine_id !== undefined && e.domaine_id !== null ? String(e.domaine_id).trim() : '';
+    if (rawEntryDomaine && rawEntryDomaine !== batchDomaineId) {
+      throw new PhotoImportHttpError(
+        400,
+        'ENTRY_DOMAINE_MISMATCH',
+        `Domaine incohérent sur l'entrée "${entryId}" : "${rawEntryDomaine}" vs lot "${batchDomaineId}".`
+      );
+    }
+
+    const rawEntryBatchId = String(e.import_batch_id || '').trim();
+    if (rawEntryBatchId && rawEntryBatchId !== batchId) {
+      throw new PhotoImportHttpError(
+        400,
+        'ENTRY_BATCH_MISMATCH',
+        `Identifiant de lot incohérent sur l'entrée "${entryId}".`
+      );
+    }
+
+    const rawEntryHash = String(e.photo_raw_hash || '').trim();
+    if (rawEntryHash && rawHash && rawEntryHash !== rawHash) {
+      throw new PhotoImportHttpError(
+        400,
+        'ENTRY_RAW_HASH_MISMATCH',
+        `Empreinte photo brute incohérente sur l'entrée "${entryId}".`
+      );
+    }
+
+    const cellKey = `${ouvrierId}__${serreId}__${batchDate}__${batchOpType}`;
+    if (seenCellKeys.has(cellKey)) {
+      throw new PhotoImportHttpError(
+        400,
+        'DUPLICATE_CELL_IN_PAYLOAD',
+        `Cellule (ouvrier/serre) en double dans le lot (${cellKey}).`
+      );
+    }
+    seenCellKeys.add(cellKey);
+  }
+
+  // Recalcul autoritatif côté serveur de la signature métier principale
+  const authoritativeSig = computeNotebookContentSignature({
+    companyId,
+    date: batchDate,
+    domaineId: batchDomaineId,
+    operationType: batchOpType,
+    items: entries.map((e) => ({
+      ouvrier_id: String(e.ouvrier_id || ''),
+      serre_id: String(e.serre_id || ''),
+      caisses: Number(e.caisses),
+    })),
+  });
+
+  for (const e of entries) {
+    const suppliedSig = String(e.photo_content_signature || '').trim();
+    if (suppliedSig && suppliedSig !== authoritativeSig) {
+      throw new PhotoImportHttpError(
+        400,
+        'ENTRY_SIGNATURE_MISMATCH',
+        `La signature métier de l'entrée "${e.id}" ne correspond pas au contenu exact du lot.`
+      );
+    }
+  }
+
+  const sigShort = getShortImportHash(authoritativeSig, 12);
+  const rawShort = rawHash ? getShortImportHash(rawHash, 8) : '';
+  const totalCaisses =
+    Math.round(entries.reduce((s, e) => s + Number(e.caisses), 0) * 100) / 100;
+  const distinctWorkers = new Set(entries.map((e) => String(e.ouvrier_id || '')).filter(Boolean)).size;
+  const nowIso = new Date().toISOString();
+
+  const normalizedEntries = entries.map((e) => {
+    const existingNotes = typeof e.notes === 'string' ? e.notes.trim() : '';
+    const sigTag = `[CARNET-SIG:${sigShort}]`;
+    const nextNotes = existingNotes.includes(sigTag)
+      ? existingNotes
+      : existingNotes
+        ? `${existingNotes} ${sigTag}`
+        : `Import carnet photo ${sigTag}`;
+    return {
+      ...e,
+      id: String(e.id).trim(),
+      company_id: companyId,
+      date: batchDate,
+      domaine_id: batchDomaineId,
+      type_operation: batchOpType,
+      caisses: Number(e.caisses),
+      import_source: 'photo_ocr',
+      import_batch_id: batchId,
+      photo_content_signature: authoritativeSig,
+      ...(rawHash ? { photo_raw_hash: rawHash } : {}),
+      notes: nextNotes,
+      created_by_id: admin.id,
+      created_by_nom: admin.nom,
+      created_at: e.created_at || nowIso,
+      updated_at: e.updated_at || nowIso,
+      updated_by_id: admin.id,
+    };
+  });
+
+  // 1. Chemin obligatoire en production : Transaction atomique PostgreSQL via RPC
+  // (pg_advisory_xact_lock + index uniques + contrôles serveur/RLS)
+  if (isSupabaseConfiguredServer && typeof dbClient?.rpc === 'function') {
+    const { data: rpcData, error: rpcErr } = await dbClient.rpc('commit_recolte_photo_import', {
+      p_batch_id: batchId,
+      p_company_id: companyId,
+      p_content_signature: authoritativeSig,
+      p_raw_files_hash: rawHash || null,
+      p_date: batchDate,
+      p_domaine_id: batchDomaineId,
+      p_type_operation: batchOpType,
+      p_total_caisses: totalCaisses,
+      p_workers_count: distinctWorkers,
+      p_admin_id: admin.id,
+      p_admin_nom: admin.nom,
+      p_entries: normalizedEntries,
+    });
+
+    if (!rpcErr && rpcData) {
+      if (rpcData.status === 'DUPLICATE_CONFLICT' || rpcData.duplicate === true) {
+        return {
+          status: 'DUPLICATE_CONFLICT',
+          matchType: rpcData.match_type || 'content_signature',
+          existingDate: rpcData.existing_date,
+          existingTotalCaisses:
+            rpcData.existing_total_caisses !== undefined ? Number(rpcData.existing_total_caisses) : undefined,
+          error:
+            rpcData.error ||
+            'Doublon bloqué atomiquement : ce carnet de récolte a déjà été enregistré.',
+        };
+      }
+
+      if (rpcData.status === 'INVALID_INPUT') {
+        throw new PhotoImportHttpError(
+          400,
+          rpcData.code || 'INVALID_PHOTO_IMPORT',
+          rpcData.error || 'Lot d\'import photo incohérent ou invalide.'
+        );
+      }
+
+      if (rpcData.status === 'IDEMPOTENT_RETRY') {
+        const presentCount = Number(rpcData.present_count ?? normalizedEntries.length);
+        if (presentCount !== normalizedEntries.length) {
+          throw new PhotoImportHttpError(
+            500,
+            'IDEMPOTENCY_COUNT_MISMATCH',
+            'Reprise idempotente refusée : nombre de lignes présentes incohérent.'
+          );
+        }
+        return { status: 'IDEMPOTENT_RETRY', savedEntries: [] };
+      }
+
+      if (rpcData.status === 'COMMITTED') {
+        const insertedCount = Number(rpcData.inserted_count ?? -1);
+        const presentCount = Number(rpcData.present_count ?? insertedCount);
+        if (insertedCount !== normalizedEntries.length || presentCount !== normalizedEntries.length) {
+          throw new PhotoImportHttpError(
+            500,
+            'ATOMIC_COUNT_MISMATCH',
+            `Incohérence transactionnelle : ${insertedCount}/${normalizedEntries.length} lignes confirmées.`
+          );
+        }
+
+        const dbMirror = readDB();
+        dbMirror.recolte_photo_imports = dbMirror.recolte_photo_imports || [];
+        if (!dbMirror.recolte_photo_imports.some((b) => b.id === batchId && b.company_id === companyId)) {
+          dbMirror.recolte_photo_imports.unshift({
+            id: batchId,
+            company_id: companyId,
+            content_signature: authoritativeSig,
+            raw_files_hash: rawHash || undefined,
+            date: batchDate,
+            domaine_id: batchDomaineId,
+            type_operation: batchOpType,
+            total_caisses: totalCaisses,
+            workers_count: distinctWorkers,
+            entries_count: normalizedEntries.length,
+            entry_ids: normalizedEntries.map((x) => x.id),
+            imported_by_id: admin.id,
+            imported_by_nom: admin.nom,
+            status: 'COMMITTED',
+            created_at: nowIso,
+          });
+          writeDB(dbMirror);
+        }
+        return { status: 'COMMITTED', savedEntries: normalizedEntries };
+      }
+    }
+
+    if (rpcErr) {
+      const rpcErrMsg = String(rpcErr.message || '');
+      const isMissingRpc =
+        rpcErr.code === 'PGRST202' ||
+        rpcErr.code === '42883' ||
+        /Could not find the function|commit_recolte_photo_import/i.test(rpcErrMsg);
+
+      if (rpcErr.code === '42501') {
+        throw new PhotoImportHttpError(
+          403,
+          'FORBIDDEN_ADMIN_ONLY',
+          rpcErrMsg || 'Action refusée par PostgreSQL : Administrateur actif requis.'
+        );
+      }
+
+      if (rpcErr.code === '22023' || rpcErr.code === '23514' || rpcErr.code === 'P0001') {
+        throw new PhotoImportHttpError(
+          400,
+          'INVALID_PHOTO_IMPORT',
+          rpcErrMsg || 'Données d\'import photo invalides.'
+        );
+      }
+
+      if (isMissingRpc) {
+        // Sur Cloud Run / production, le verrou mémoire mono-instance ne protège PAS entre instances :
+        // on refuse proprement (HTTP 503) pour préserver l'outbox client et exiger la migration SQL.
+        if (isProductionMultiInstanceEnv()) {
+          throw new PhotoImportHttpError(
+            503,
+            'PHOTO_IMPORT_RPC_NOT_DEPLOYED',
+            'Protection atomique PostgreSQL requise en production : la fonction SQL commit_recolte_photo_import n\'est pas encore déployée dans Supabase. Les données restent en attente dans la file de synchronisation.'
+          );
+        }
+        console.warn(
+          '[RECOLTE PHOTO][DEV ONLY] RPC commit_recolte_photo_import absente dans Supabase — utilisation du repli mono-processus (bloqué en production).'
+        );
+      } else {
+        throw new PhotoImportHttpError(
+          500,
+          'POSTGRES_RPC_ERROR',
+          'Erreur transactionnelle PostgreSQL import photo: ' + rpcErrMsg
+        );
+      }
+    }
+  }
+
+  // 2. Repli mono-processus STRICTEMENT réservé au développement local ou mode JSON hors Supabase
+  // (jamais utilisé en production Cloud Run avec Supabase configuré)
+  return withCompanyPhotoImportLock(companyId, async () => {
+    const liveRows = await fetchAllPaginated(dbClient, 'recolte_entries', companyId);
+
+    // Validation des référentiels ouvriers / serres / domaines si disponibles côté DB
+    if (isSupabaseConfiguredServer && typeof dbClient?.from === 'function') {
+      const workerIds = Array.from(new Set(normalizedEntries.map((x) => String(x.ouvrier_id))));
+      const serreIds = Array.from(new Set(normalizedEntries.map((x) => String(x.serre_id))));
+      const { data: wRows, error: wErr } = await dbClient
+        .from('ouvriers')
+        .select('id, company_id, actif')
+        .eq('company_id', companyId)
+        .in('id', workerIds);
+      if (!wErr && Array.isArray(wRows)) {
+        const activeWorkerSet = new Set(wRows.filter((w: any) => w.actif !== false).map((w: any) => w.id));
+        const badWorker = workerIds.find((id) => !activeWorkerSet.has(id));
+        if (badWorker) {
+          throw new PhotoImportHttpError(
+            400,
+            'INVALID_OR_INACTIVE_WORKER',
+            `Ouvrier "${badWorker}" introuvable, inactif ou hors entreprise.`
+          );
+        }
+      }
+
+      const { data: sRows, error: sErr } = await dbClient
+        .from('serres')
+        .select('id, company_id, actif, domaine_id')
+        .eq('company_id', companyId)
+        .in('id', serreIds);
+      if (!sErr && Array.isArray(sRows)) {
+        const serreById = new Map<string, any>(sRows.map((s: any) => [s.id, s]));
+        for (const sId of serreIds) {
+          const sRow = serreById.get(sId);
+          if (!sRow || sRow.actif === false) {
+            throw new PhotoImportHttpError(
+              400,
+              'INVALID_OR_INACTIVE_SERRE',
+              `Serre "${sId}" introuvable, inactive ou hors entreprise.`
+            );
+          }
+          if (!isHistoricalSerreAllowedInDomaine(sRow.domaine_id, batchDomaineId)) {
+            throw new PhotoImportHttpError(
+              400,
+              'SERRE_DOMAINE_MISMATCH',
+              `La serre "${sRow.id}" (domaine=${sRow.domaine_id || 'aucun'}) n'appartient pas au domaine "${batchDomaineId}".`
+            );
+          }
+        }
+      }
+    } else {
+      // Vérification locale des serres configurées en mode JSON/hors Supabase
+      const localDb = readDB();
+      const localSerres = [...DEFAULT_DB.serres, ...(localDb.serres || [])].filter(
+        (s) => s && s.company_id === companyId
+      );
+      if (localSerres.length > 0) {
+        const localSerreById = new Map<string, any>(localSerres.map((s) => [s.id, s]));
+        for (const ne of normalizedEntries) {
+          const sRow = localSerreById.get(String(ne.serre_id));
+          if (sRow) {
+            if (sRow.actif === false) {
+              throw new PhotoImportHttpError(
+                400,
+                'INVALID_OR_INACTIVE_SERRE',
+                `Serre "${ne.serre_id}" inactive ou hors entreprise.`
+              );
+            }
+            if (!isHistoricalSerreAllowedInDomaine(sRow.domaine_id, batchDomaineId)) {
+              throw new PhotoImportHttpError(
+                400,
+                'SERRE_DOMAINE_MISMATCH',
+                `La serre "${sRow.id}" (domaine=${sRow.domaine_id || 'aucun'}) n'appartient pas au domaine "${batchDomaineId}".`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const db = readDB();
+    const batches = (db.recolte_photo_imports || []).filter(
+      (b) => b.company_id === companyId && b.status === 'COMMITTED'
+    );
+
+    // 2a. Vérifier reprise idempotente exacte du même lot (toutes les lignes doivent être présentes)
+    const sameBatch = batches.find((b) => b.id === batchId);
+    const allIdsAlreadyCommittedSameBatch =
+      normalizedEntries.length > 0 &&
+      normalizedEntries.every((ne) => {
+        const found = liveRows.find((lr) => lr.id === ne.id);
+        return Boolean(found && found.import_batch_id === batchId);
+      });
+    if (sameBatch) {
+      if (sameBatch.content_signature !== authoritativeSig || !allIdsAlreadyCommittedSameBatch) {
+        return {
+          status: 'DUPLICATE_CONFLICT',
+          matchType: 'batch_id_mismatch',
+          existingDate: sameBatch.date,
+          existingTotalCaisses: sameBatch.total_caisses,
+          error: 'Conflit de lot : cet identifiant de lot existe déjà avec un contenu différent ou incomplet.',
+        };
+      }
+      return { status: 'IDEMPOTENT_RETRY', savedEntries: [] };
+    }
+    if (allIdsAlreadyCommittedSameBatch) {
+      return { status: 'IDEMPOTENT_RETRY', savedEntries: [] };
+    }
+
+    // Rejet strict de tout conflit d'ID avec une entrée existante d'un autre lot ou saisie manuelle
+    const incomingIdSet = new Set(normalizedEntries.map((ne) => ne.id));
+    const conflictingIdRow = liveRows.find(
+      (lr) => incomingIdSet.has(lr.id) && lr.import_batch_id !== batchId
+    );
+    if (conflictingIdRow) {
+      return {
+        status: 'DUPLICATE_CONFLICT',
+        matchType: 'entry_id_conflict',
+        existingDate: conflictingIdRow.date,
+        error: `Conflit d'identifiant rejeté : l'entrée "${conflictingIdRow.id}" existe déjà.`,
+      };
+    }
+
+    // 2b. Vérifier doublon par signature métier principale dans les lots enregistrés
+    const dupBatchBySig = batches.find(
+      (b) => b.id !== batchId && b.content_signature === authoritativeSig
+    );
+    if (dupBatchBySig) {
+      return {
+        status: 'DUPLICATE_CONFLICT',
+        matchType: 'content_signature',
+        existingDate: dupBatchBySig.date,
+        existingTotalCaisses: dupBatchBySig.total_caisses,
+        error: 'Doublon bloqué : un carnet avec cette même signature métier a déjà été enregistré.',
+      };
+    }
+
+    // 2c. Vérifier doublon par hash brut complémentaire dans les lots enregistrés
+    if (rawHash) {
+      const dupBatchByRaw = batches.find(
+        (b) => b.id !== batchId && b.raw_files_hash && b.raw_files_hash === rawHash
+      );
+      if (dupBatchByRaw) {
+        return {
+          status: 'DUPLICATE_CONFLICT',
+          matchType: 'raw_files_hash',
+          existingDate: dupBatchByRaw.date,
+          existingTotalCaisses: dupBatchByRaw.total_caisses,
+          error: 'Doublon bloqué : cette même photo de carnet a déjà été importée.',
+        };
+      }
+    }
+
+    // 2d. Vérifier contre les lignes recolte_entries existantes (colonne, note ou groupe canonique reconstruit)
+    const matchingExistingByColOrTag = liveRows.filter(
+      (r) =>
+        r.import_batch_id !== batchId &&
+        (r.photo_content_signature === authoritativeSig ||
+          (sigShort && extractNoteTag(r.notes, 'CARNET-SIG') === sigShort) ||
+          (rawHash && r.photo_raw_hash === rawHash) ||
+          (rawShort && extractNoteTag(r.notes, 'CARNET-RAW') === rawShort))
+    );
+    if (matchingExistingByColOrTag.length > 0) {
+      const totalExisting =
+        Math.round(
+          matchingExistingByColOrTag.reduce((s, r) => s + (Number(r.caisses) || 0), 0) * 100
+        ) / 100;
+      return {
+        status: 'DUPLICATE_CONFLICT',
+        matchType: 'content_signature',
+        existingDate: matchingExistingByColOrTag[0].date,
+        existingTotalCaisses: totalExisting,
+        error: 'Doublon bloqué : des enregistrements avec cette même signature de carnet existent déjà.',
+      };
+    }
+
+    // Reconstruction canonique par groupe (protège contre deux appareils différents sans colonne SQL dédiée)
+    const groups = new Map<string, any[]>();
+    for (const r of liveRows) {
+      if (r.import_batch_id === batchId) continue;
+      const bKey =
+        r.import_batch_id ||
+        extractNoteTag(r.notes, 'CARNET-SIG') ||
+        extractNoteTag(r.notes, 'CARNET-PHOTO') ||
+        `${r.date}__${r.domaine_id || 'dom_d2'}__${r.type_operation || 'RECOLTE'}`;
+      const gKey = `${r.date}__${r.domaine_id || 'dom_d2'}__${r.type_operation || 'RECOLTE'}__${bKey}`;
+      const list = groups.get(gKey) || [];
+      list.push(r);
+      groups.set(gKey, list);
+    }
+    for (const grp of groups.values()) {
+      const f = grp[0];
+      const grpSig = computeNotebookContentSignature({
+        companyId,
+        date: f.date,
+        domaineId: f.domaine_id || 'dom_d2',
+        operationType: f.type_operation || 'RECOLTE',
+        items: grp.map((x) => ({
+          ouvrier_id: x.ouvrier_id,
+          serre_id: x.serre_id,
+          caisses: Number(x.caisses) || 0,
+        })),
+      });
+      if (grpSig === authoritativeSig) {
+        const totalExisting =
+          Math.round(grp.reduce((s, r) => s + (Number(r.caisses) || 0), 0) * 100) / 100;
+        return {
+          status: 'DUPLICATE_CONFLICT',
+          matchType: 'content_signature',
+          existingDate: f.date,
+          existingTotalCaisses: totalExisting,
+          error: 'Doublon bloqué : un carnet identique (même date, domaine, ouvriers, serres et quantités) existe déjà.',
+        };
+      }
+    }
+
+    // 2e. Aucun conflit : persister les entrées + enregistrer le lot atomiquement
+    await upsertRecolteEntriesToDb(dbClient, companyId, normalizedEntries, admin.id);
+
+    const fresh = readDB();
+    fresh.recolte_photo_imports = fresh.recolte_photo_imports || [];
+    fresh.recolte_photo_imports.unshift({
+      id: batchId,
+      company_id: companyId,
+      content_signature: authoritativeSig,
+      raw_files_hash: rawHash || undefined,
+      date: batchDate,
+      domaine_id: batchDomaineId,
+      type_operation: batchOpType,
+      total_caisses: totalCaisses,
+      workers_count: distinctWorkers,
+      entries_count: normalizedEntries.length,
+      entry_ids: normalizedEntries.map((x) => x.id),
+      imported_by_id: admin.id,
+      imported_by_nom: admin.nom,
+      status: 'COMMITTED',
+      created_at: nowIso,
+    });
+    writeDB(fresh);
+
+    return { status: 'COMMITTED', savedEntries: normalizedEntries };
+  });
+}
+
+async function voidPhotoImportBatchesIfEmptyServer(
+  dbClient: any,
+  companyId: string,
+  remainingRows: any[],
+  adminId?: string
+): Promise<void> {
+  try {
+    const activeBatchIdsOnRows = new Set(
+      remainingRows.map((r) => r?.import_batch_id).filter(Boolean)
+    );
+    const db = readDB();
+    const voidedIds: string[] = [];
+    let changed = false;
+    db.recolte_photo_imports = (db.recolte_photo_imports || []).map((b) => {
+      if (b.company_id === companyId && b.status === 'COMMITTED') {
+        const hasRemainingById =
+          Array.isArray(b.entry_ids) &&
+          b.entry_ids.some((eid) => remainingRows.some((r) => r.id === eid));
+        const hasRemainingByBatch = activeBatchIdsOnRows.has(b.id);
+        if (!hasRemainingById && !hasRemainingByBatch) {
+          changed = true;
+          voidedIds.push(b.id);
+          return { ...b, status: 'VOIDED' as const, voided_at: new Date().toISOString() };
+        }
+      }
+      return b;
+    });
+    if (changed) {
+      writeDB(db);
+    }
+    if (
+      isSupabaseConfiguredServer &&
+      voidedIds.length > 0 &&
+      adminId &&
+      typeof dbClient?.rpc === 'function'
+    ) {
+      await dbClient
+        .rpc('void_recolte_photo_batches_if_empty', {
+          p_company_id: companyId,
+          p_batch_ids: voidedIds,
+          p_admin_id: adminId,
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Non bloquant
+  }
+}
 
 async function upsertRecolteEntriesToDb(
   dbClient: any,
@@ -645,6 +1443,12 @@ async function upsertRecolteEntriesToDb(
     };
     if (row.type_operation !== undefined) clean.type_operation = row.type_operation;
     if (row.domaine_id !== undefined) clean.domaine_id = row.domaine_id;
+    if (row.import_source !== undefined) clean.import_source = row.import_source;
+    if (row.import_batch_id !== undefined) clean.import_batch_id = row.import_batch_id;
+    if (row.photo_content_signature !== undefined) {
+      clean.photo_content_signature = row.photo_content_signature;
+    }
+    if (row.photo_raw_hash !== undefined) clean.photo_raw_hash = row.photo_raw_hash;
     if (row.updated_by_id !== undefined) {
       clean.updated_by_id = isSupabaseConfiguredServer
         ? resolveValidProfileUuid(row.updated_by_id)
@@ -693,6 +1497,41 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, error: 'Accès refusé pour une autre entreprise.' });
     }
 
+    const incomingPending = Array.isArray(pendingEntries) ? pendingEntries : [];
+    const incomingPhotoEntries = incomingPending.filter((item) => isPhotoImportEntry(item));
+    const incomingManualEntries = incomingPending.filter((item) => !isPhotoImportEntry(item));
+    const cleanDelIds = Array.isArray(deletedIds)
+      ? deletedIds.map((id: any) => String(id)).filter(Boolean)
+      : [];
+
+    // Contrôle RBAC strict AVANT toute lecture/RPC : l'import photo est réservé exclusivement à l'Administrateur authentifié
+    let verifiedAdminForPhoto: { id: string; nom: string; company_id: string } | null = null;
+    if (incomingPhotoEntries.length > 0) {
+      if (auth.user.role !== 'admin') {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN_ADMIN_ONLY',
+          error: 'Action interdite : l\'import de carnet récolte par photo est réservé exclusivement à l\'Administrateur.',
+        });
+      }
+      const adminAuth = await authenticateAdmin(req);
+      if (
+        !adminAuth.authenticated ||
+        !adminAuth.admin ||
+        adminAuth.admin.id !== auth.user.id ||
+        adminAuth.admin.company_id !== companyId
+      ) {
+        return res.status(adminAuth.statusCode || 403).json({
+          success: false,
+          code: 'FORBIDDEN_ADMIN_ONLY',
+          error:
+            adminAuth.error ||
+            'Action interdite : identité Administrateur vérifiée requise pour l\'import carnet photo.',
+        });
+      }
+      verifiedAdminForPhoto = adminAuth.admin;
+    }
+
     const dbClient = isSupabaseConfiguredServer
       ? (supabaseAdmin || auth.supabaseClient)
       : createLocalDbClient();
@@ -706,6 +1545,34 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
     for (const row of remoteRows) {
       if (row?.id) map.set(row.id, row);
     }
+
+    // Vérifier les suppressions d'entrées photo AVANT toute écriture partielle (manuelle ou photo)
+    if (cleanDelIds.length > 0) {
+      const deletingPhotoEntries = cleanDelIds.some((id) => {
+        const targetRow = map.get(id);
+        return targetRow && isPhotoImportEntry(targetRow);
+      });
+      if (deletingPhotoEntries) {
+        if (auth.user.role !== 'admin') {
+          return res.status(403).json({
+            success: false,
+            code: 'FORBIDDEN_ADMIN_ONLY',
+            error: 'Action interdite : seul un Administrateur peut supprimer un import carnet photo.',
+          });
+        }
+        const adminAuthDel = verifiedAdminForPhoto
+          ? { authenticated: true, admin: verifiedAdminForPhoto }
+          : await authenticateAdmin(req);
+        if (!adminAuthDel.authenticated || !adminAuthDel.admin || adminAuthDel.admin.company_id !== companyId) {
+          return res.status(403).json({
+            success: false,
+            code: 'FORBIDDEN_ADMIN_ONLY',
+            error: 'Action interdite : Administrateur vérifié requis pour supprimer un import photo.',
+          });
+        }
+      }
+    }
+
     const legacyToSeed: any[] = [];
     for (const localRow of (db.recoltes || []).filter((r) => r && r.company_id === companyId)) {
       if (localRow?.id && !map.has(localRow.id)) {
@@ -717,10 +1584,59 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
       await upsertRecolteEntriesToDb(dbClient, companyId, legacyToSeed, auth.user.id);
     }
 
-    // 3. Traiter les créations/mises à jour client (LWW déterministe)
+    // 3a. Traiter atomiquement les lots d'import carnet photo (résistant aux imports simultanés)
+    let photoSyncedCount = 0;
+    if (incomingPhotoEntries.length > 0 && verifiedAdminForPhoto) {
+      const batchesMap = new Map<string, any[]>();
+      for (const item of incomingPhotoEntries) {
+        if (!item || !item.id) continue;
+        const bId = String(
+          item.import_batch_id ||
+            item.photo_content_signature ||
+            extractNoteTag(item.notes, 'CARNET-SIG') ||
+            `batch_ph_legacy_${item.date || 'nodate'}`
+        );
+        const list = batchesMap.get(bId) || [];
+        list.push(item);
+        batchesMap.set(bId, list);
+      }
+
+      for (const [batchId, batchEntries] of batchesMap.entries()) {
+        const commitRes = await commitPhotoImportBatchAtomic({
+          dbClient,
+          companyId: verifiedAdminForPhoto.company_id,
+          admin: { id: verifiedAdminForPhoto.id, nom: verifiedAdminForPhoto.nom },
+          batchId,
+          entries: batchEntries,
+        });
+
+        if (commitRes.status === 'DUPLICATE_CONFLICT') {
+          // Règle stricte : ne supprimer ni écraser aucune donnée existante, renvoyer 409 Conflict
+          return res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_PHOTO_IMPORT',
+            matchType: commitRes.matchType || 'content_signature',
+            existingDate: commitRes.existingDate,
+            existingTotalCaisses: commitRes.existingTotalCaisses,
+            error:
+              commitRes.error ||
+              'Doublon bloqué : ce carnet de récolte a déjà été enregistré.',
+          });
+        }
+
+        if (commitRes.status === 'COMMITTED' && Array.isArray(commitRes.savedEntries)) {
+          for (const saved of commitRes.savedEntries) {
+            map.set(saved.id, saved);
+          }
+          photoSyncedCount += commitRes.savedEntries.length;
+        }
+      }
+    }
+
+    // 3b. Traiter les créations/mises à jour manuelles client (LWW déterministe)
     const toUpsert: any[] = [];
-    if (Array.isArray(pendingEntries) && pendingEntries.length > 0) {
-      for (const clientItem of pendingEntries) {
+    if (incomingManualEntries.length > 0) {
+      for (const clientItem of incomingManualEntries) {
         if (!clientItem || !clientItem.id) continue;
         const existing = map.get(clientItem.id);
         if (existing && existing.company_id && existing.company_id !== companyId) {
@@ -758,26 +1674,32 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
 
     // 4. Traiter les suppressions explicites client
     let deletedCount = 0;
-    if (Array.isArray(deletedIds) && deletedIds.length > 0) {
-      const cleanDelIds = deletedIds.map((id: any) => String(id)).filter(Boolean);
-      if (cleanDelIds.length > 0) {
-        const { error: delErr } = await dbClient
-          .from('recolte_entries')
-          .delete()
-          .eq('company_id', companyId)
-          .in('id', cleanDelIds);
-        if (delErr) {
-          throw new Error('Erreur suppression récolte PostgreSQL: ' + delErr.message);
-        }
-        for (const delId of cleanDelIds) {
-          if (map.delete(delId)) deletedCount += 1;
-        }
+    if (cleanDelIds.length > 0) {
+      const { error: delErr } = await dbClient
+        .from('recolte_entries')
+        .delete()
+        .eq('company_id', companyId)
+        .in('id', cleanDelIds);
+      if (delErr) {
+        throw new Error('Erreur suppression récolte PostgreSQL: ' + delErr.message);
+      }
+      for (const delId of cleanDelIds) {
+        if (map.delete(delId)) deletedCount += 1;
       }
     }
 
     const filtered = Array.from(map.values()).sort((a, b) =>
       String(b.created_at || '').localeCompare(String(a.created_at || ''))
     );
+
+    if (deletedCount > 0) {
+      await voidPhotoImportBatchesIfEmptyServer(
+        dbClient,
+        companyId,
+        filtered,
+        auth.user.role === 'admin' ? auth.user.id : undefined
+      );
+    }
 
     // 5. Miroir local non destructif (préserve les autres sociétés)
     const freshDb = readDB();
@@ -788,11 +1710,18 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
     res.json({
       success: true,
       allEntries: filtered,
-      syncedCount: toUpsert.length,
+      syncedCount: toUpsert.length + photoSyncedCount,
       deletedCount,
       timestamp: Date.now(),
     });
   } catch (err: unknown) {
+    if (err instanceof PhotoImportHttpError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+      });
+    }
     const msg = err instanceof Error ? err.message : 'Erreur serveur';
     res.status(500).json({ success: false, error: msg });
   }
@@ -849,6 +1778,14 @@ app.post('/api/recolte', async (req: Request, res: Response) => {
 
     if (!Array.isArray(entries) || entries.length === 0) {
       return res.status(400).json({ success: false, error: 'Aucune donnée de récolte fournie.' });
+    }
+
+    if (entries.some((e: any) => isPhotoImportEntry(e))) {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_ADMIN_ONLY',
+        error: 'Les imports par photo doivent passer par le flux atomique Administrateur (/api/recolte/sync).',
+      });
     }
 
     const now = new Date().toISOString();
@@ -914,6 +1851,21 @@ app.delete('/api/recolte/:id', async (req: Request, res: Response) => {
       ? (supabaseAdmin || auth.supabaseClient)
       : createLocalDbClient();
 
+    const { data: targetRow } = await dbClient
+      .from('recolte_entries')
+      .select('*')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .maybeSingle();
+
+    if (targetRow && isPhotoImportEntry(targetRow) && auth.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_ADMIN_ONLY',
+        error: 'Action interdite : seul un Administrateur peut supprimer une entrée issue d\'un carnet photo.',
+      });
+    }
+
     const { error } = await dbClient
       .from('recolte_entries')
       .delete()
@@ -924,13 +1876,59 @@ app.delete('/api/recolte/:id', async (req: Request, res: Response) => {
       throw new Error('Erreur suppression récolte PostgreSQL: ' + error.message);
     }
 
+    const remainingRemote = await fetchAllPaginated(dbClient, 'recolte_entries', companyId);
     const db = readDB();
-    db.recoltes = (db.recoltes || []).filter((r) => r.id !== id || r.company_id !== companyId);
+    const otherCompanies = (db.recoltes || []).filter((r) => r.company_id !== companyId);
+    db.recoltes = [...otherCompanies, ...remainingRemote.filter((r) => r.id !== id)];
     writeDB(db);
+
+    if (auth.user.role === 'admin') {
+      await voidPhotoImportBatchesIfEmptyServer(
+        dbClient,
+        companyId,
+        db.recoltes.filter((r) => r.company_id === companyId),
+        auth.user.id
+      );
+    }
     res.json({ success: true });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Erreur suppression';
     res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// Extraction OCR + reconnaissance manuscrite d'un carnet papier de récolte (EXCLUSIVEMENT Administrateur)
+app.post('/api/recolte/ocr-extract', async (req: Request, res: Response) => {
+  const auth = await authenticateAdmin(req);
+  if (!auth.authenticated || !auth.admin) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const { companyId: requestedCompanyId, images, activeWorkers, serres, domaines, hintDate, hintDomaineId } =
+      req.body || {};
+    const companyId = auth.admin.company_id;
+
+    if (requestedCompanyId && String(requestedCompanyId).trim() !== companyId) {
+      return res.status(403).json({ success: false, error: 'Accès refusé pour une autre entreprise.' });
+    }
+
+    const result = await extractRecolteNotebookFromImages({
+      images: Array.isArray(images) ? images : [],
+      activeWorkers: Array.isArray(activeWorkers) ? activeWorkers : [],
+      serres: Array.isArray(serres) ? serres : [],
+      domaines: Array.isArray(domaines) ? domaines : [],
+      hintDate: hintDate ? String(hintDate) : undefined,
+      hintDomaineId: hintDomaineId ? String(hintDomaineId) : undefined,
+    });
+
+    return res.json({ success: true, extraction: result });
+  } catch (err: unknown) {
+    if (err instanceof RecolteOcrServiceError) {
+      return res.status(err.statusCode).json({ success: false, error: err.message });
+    }
+    const msg = err instanceof Error ? err.message : 'Erreur OCR serveur';
+    return res.status(500).json({ success: false, error: msg });
   }
 });
 
@@ -961,35 +1959,40 @@ app.get('/api/serres', async (req: Request, res: Response) => {
         .select('*')
         .eq('company_id', companyId)
         .order('ordre', { ascending: true });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        list = data.filter((s: any) => !isAnomalousSerre23(s));
+      if (error) {
+        return res.status(500).json({ success: false, error: 'Erreur lecture serres: ' + error.message });
       }
+      list = Array.isArray(data) ? data.filter((s: any) => !isAnomalousSerre23(s)) : [];
     }
 
     if (list.length === 0) {
       const db = readDB();
-      const canonicalById = new Map(DEFAULT_DB.serres.map((s) => [s.id, s]));
       const mergedMap = new Map<string, any>();
 
-      for (const defS of DEFAULT_DB.serres) {
-        if (defS.company_id === companyId) {
-          mergedMap.set(defS.id, { ...defS });
+      if (companyId === 'cie_lahcen_pointeur' && !isSupabaseConfiguredServer) {
+        const canonicalById = new Map(DEFAULT_DB.serres.map((s) => [s.id, s]));
+        for (const defS of DEFAULT_DB.serres) {
+          if (defS.company_id === companyId) {
+            mergedMap.set(defS.id, { ...defS });
+          }
         }
+        for (const localS of db.serres || []) {
+          if (!localS || isAnomalousSerre23(localS)) continue;
+          if (localS.company_id !== companyId) continue;
+          const canon = canonicalById.get(localS.id);
+          mergedMap.set(localS.id, {
+            ...canon,
+            ...localS,
+            domaine_id: localS.domaine_id || canon?.domaine_id || null,
+            ordre: canon?.ordre ?? localS.ordre,
+          });
+        }
+        list = Array.from(mergedMap.values()).sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
+      } else if (!isSupabaseConfiguredServer) {
+        list = (db.serres || []).filter(
+          (localS: any) => localS && !isAnomalousSerre23(localS) && localS.company_id === companyId
+        );
       }
-
-      for (const localS of db.serres || []) {
-        if (!localS || isAnomalousSerre23(localS)) continue;
-        if (localS.company_id !== companyId) continue;
-        const canon = canonicalById.get(localS.id);
-        mergedMap.set(localS.id, {
-          ...canon,
-          ...localS,
-          domaine_id: localS.domaine_id || canon?.domaine_id || null,
-          ordre: canon?.ordre ?? localS.ordre,
-        });
-      }
-
-      list = Array.from(mergedMap.values()).sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
     }
 
     // Deduplicate D2 serres (Serre 1 to Serre 15) and unique IDs
@@ -1048,6 +2051,107 @@ app.get('/api/serres', async (req: Request, res: Response) => {
   }
 });
 
+// Récupérer les domaines partagés de l'entreprise
+app.get('/api/domaines', async (req: Request, res: Response) => {
+  const auth = await authenticateActiveUser(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const requestedCompanyId = req.query.companyId ? String(req.query.companyId).trim() : '';
+    if (requestedCompanyId && requestedCompanyId !== companyId) {
+      return res.status(403).json({ success: false, error: 'Accès refusé pour une autre entreprise.' });
+    }
+
+    const dbClient = supabaseAdmin || auth.supabaseClient;
+    let list: any[] = [];
+
+    if (isSupabaseConfiguredServer) {
+      let query = dbClient.from('domaines').select('*');
+      if (companyId === 'cie_lahcen_pointeur') {
+        query = query.or(`company_id.eq.${companyId},company_id.is.null`);
+      } else {
+        query = query.eq('company_id', companyId);
+      }
+      const { data, error } = await query.order('ordre', { ascending: true });
+      if (error) {
+        return res.status(500).json({ success: false, error: 'Erreur lecture domaines: ' + error.message });
+      }
+      list = Array.isArray(data)
+        ? data
+            .filter((d: any) => d && (d.company_id ? d.company_id === companyId : companyId === 'cie_lahcen_pointeur'))
+            .map((d: any) => ({ ...d, company_id: d.company_id || companyId }))
+        : [];
+    } else {
+      const db = readDB();
+      list = (db.domaines || [])
+        .filter((d: any) => d && (d.company_id ? d.company_id === companyId : companyId === 'cie_lahcen_pointeur'))
+        .map((d: any) => ({ ...d, company_id: d.company_id || companyId }));
+      if (list.length === 0 && companyId === 'cie_lahcen_pointeur') {
+        list = [
+          { id: 'dom_d2', company_id: 'cie_lahcen_pointeur', nom: 'D2', ordre: 1 },
+          { id: 'dom_d3', company_id: 'cie_lahcen_pointeur', nom: 'D3', ordre: 2 },
+          { id: 'dom_d5', company_id: 'cie_lahcen_pointeur', nom: 'D5', ordre: 3 },
+          { id: 'dom_d1', company_id: 'cie_lahcen_pointeur', nom: 'D1', ordre: 4 },
+          { id: 'dom_d4', company_id: 'cie_lahcen_pointeur', nom: 'D4', ordre: 5 },
+        ];
+      }
+    }
+
+    if (auth.user.role === 'caporal_contractuelles' && auth.user.domaines_autorises && auth.user.domaines_autorises.length > 0) {
+      const allowed = new Set(auth.user.domaines_autorises.map((x) => String(x).trim().toLowerCase()));
+      list = list.filter(
+        (d: any) => allowed.has(String(d.id || '').trim().toLowerCase()) || allowed.has(String(d.nom || '').trim().toLowerCase())
+      );
+    }
+
+    list.sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
+    return res.json({ success: true, domaines: list });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur lecture domaines' });
+  }
+});
+
+// Récupérer les tâches partagées de l'entreprise
+app.get('/api/taches', async (req: Request, res: Response) => {
+  const auth = await authenticateActiveUser(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  if (auth.user.role === 'caporal_contractuelles') {
+    return res.status(403).json({ success: false, error: 'Accès refusé pour ce rôle.' });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const requestedCompanyId = req.query.companyId ? String(req.query.companyId).trim() : '';
+    if (requestedCompanyId && requestedCompanyId !== companyId) {
+      return res.status(403).json({ success: false, error: 'Accès refusé pour une autre entreprise.' });
+    }
+
+    const dbClient = supabaseAdmin || auth.supabaseClient;
+    if (isSupabaseConfiguredServer) {
+      const { data, error } = await dbClient
+        .from('taches')
+        .select('*')
+        .eq('company_id', companyId);
+      if (error) {
+        return res.status(500).json({ success: false, error: 'Erreur lecture taches: ' + error.message });
+      }
+      return res.json({ success: true, taches: Array.isArray(data) ? data : [] });
+    }
+
+    const db = readDB();
+    const localTaches = (db.taches || []).filter((t: any) => t && t.company_id === companyId);
+    return res.json({ success: true, taches: localTaches });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur lecture tâches' });
+  }
+});
+
 // Récupérer les utilisateurs de l'entreprise (Admin actif requis, sans sels ni hashs)
 app.get('/api/users', async (req: Request, res: Response) => {
   const auth = await authenticateAdmin(req);
@@ -1078,6 +2182,80 @@ app.get('/api/users', async (req: Request, res: Response) => {
     res.json({ success: true, users: safeUsers });
   } catch (err: unknown) {
     res.status(500).json({ success: false, error: 'Erreur users' });
+  }
+});
+
+// Mise à jour sécurisée d'un compte utilisateur de la même entreprise (Admin actif requis)
+app.patch('/api/users/:id', async (req: Request, res: Response) => {
+  const auth = await authenticateAdmin(req);
+  if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const targetId = String(req.params.id || '').trim();
+    const companyId = auth.admin.company_id;
+    const { password, actif } = req.body || {};
+
+    if (!targetId) {
+      return res.status(400).json({ success: false, error: 'Identifiant utilisateur manquant.' });
+    }
+
+    if (password !== undefined && String(password).trim().length < 4) {
+      return res.status(400).json({ success: false, error: 'Mot de passe trop court (minimum 4 caractères).' });
+    }
+
+    if (supabaseAdmin) {
+      const { data: existingProfile, error: readErr } = await supabaseAdmin
+        .from('profiles')
+        .select('*')
+        .eq('id', targetId)
+        .eq('company_id', companyId)
+        .maybeSingle();
+
+      if (readErr) {
+        return res.status(500).json({ success: false, error: readErr.message });
+      }
+      if (!existingProfile) {
+        return res.status(404).json({ success: false, error: 'Utilisateur introuvable dans votre entreprise.' });
+      }
+
+      if (password !== undefined) {
+        const { error: pwdErr } = await supabaseAdmin.auth.admin.updateUserById(targetId, {
+          password: String(password).trim(),
+        });
+        if (pwdErr) {
+          return res.status(500).json({ success: false, error: 'Échec mise à jour mot de passe Auth: ' + pwdErr.message });
+        }
+      }
+
+      if (actif !== undefined) {
+        if (existingProfile.role === 'admin' && actif === false) {
+          return res.status(400).json({ success: false, error: 'Impossible de désactiver un compte Administrateur.' });
+        }
+        const { error: updErr } = await supabaseAdmin
+          .from('profiles')
+          .update({ actif: Boolean(actif) })
+          .eq('id', targetId)
+          .eq('company_id', companyId);
+        if (updErr) {
+          return res.status(500).json({ success: false, error: updErr.message });
+        }
+      }
+    }
+
+    const db = readDB();
+    const idx = (db.users || []).findIndex(
+      (u: any) => u.id === targetId && (!u.company_id || u.company_id === companyId)
+    );
+    if (idx >= 0 && actif !== undefined) {
+      db.users[idx].actif = Boolean(actif);
+      writeDB(db);
+    }
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur mise à jour utilisateur.' });
   }
 });
 
@@ -1178,6 +2356,25 @@ function createLocalDbClient() {
       gte: (col2: string, val2: any) => createQueryBuilder(table, (x: any) => filterFn(x) && x[col2] >= val2, rangeBounds),
       lte: (col2: string, val2: any) => createQueryBuilder(table, (x: any) => filterFn(x) && x[col2] <= val2, rangeBounds),
       in: (col2: string, vals: any[]) => createQueryBuilder(table, (x: any) => filterFn(x) && Array.isArray(vals) && vals.includes(x[col2]), rangeBounds),
+      or: (expr: string) => {
+        const clauses = String(expr || '')
+          .split(',')
+          .map((c) => c.trim())
+          .filter(Boolean);
+        return createQueryBuilder(
+          table,
+          (x: any) =>
+            filterFn(x) &&
+            clauses.some((cl) => {
+              const eqMatch = cl.match(/^([a-zA-Z0-9_]+)\.eq\.(.+)$/);
+              if (eqMatch) return String(x?.[eqMatch[1]] ?? '') === eqMatch[2];
+              const isNullMatch = cl.match(/^([a-zA-Z0-9_]+)\.is\.null$/i);
+              if (isNullMatch) return x?.[isNullMatch[1]] === null || x?.[isNullMatch[1]] === undefined;
+              return false;
+            }),
+          rangeBounds
+        );
+      },
       order: (_col2: string, _opts?: any) => q,
       range: (from: number, to: number) => createQueryBuilder(table, filterFn, { from, to }),
       limit: (n: number) => ({
@@ -1654,6 +2851,133 @@ async function authenticateCaporalOrAdmin(req: Request): Promise<{
   }
 }
 
+// Authentification stricte CAPORAL CONTRACTUEL (caporal_contractuel) ou ADMIN
+// Exclut formellement caporal (Récolte), caporal_contractuelles (Tariq) et lecteur
+async function authenticateCaporalContractuelOrAdmin(req: Request): Promise<{
+  authenticated: boolean;
+  error?: string;
+  statusCode?: number;
+  user?: { id: string; nom: string; role: 'admin' | 'caporal_contractuel'; company_id: string };
+  supabaseClient?: any;
+}> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return { authenticated: false, error: 'Authentification requise (en-tête manquant).', statusCode: 401 };
+  }
+
+  const token = authHeader.replace('Bearer ', '').trim();
+  if (!token || token === 'none') {
+    return { authenticated: false, error: 'Jeton de session manquant ou invalide.', statusCode: 401 };
+  }
+
+  if (
+    isDevTokensEnabled() &&
+    (STATIC_ADMIN_DEV_TOKENS.has(token) || STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token))
+  ) {
+    const isCapContractuel = STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token);
+    const db = readDB();
+    const companies = db.companies || [];
+    const profileCompanyId = 'cie_lahcen_pointeur';
+    const clientCompanyHeader = (req.headers['x-company-id'] as string || '').trim();
+
+    if (clientCompanyHeader && clientCompanyHeader !== profileCompanyId) {
+      return {
+        authenticated: false,
+        error: `Violation de cloisonnement : l'en-tête x-company-id ("${clientCompanyHeader}") ne correspond pas à l'entreprise du profil authentifié.`,
+        statusCode: 400,
+      };
+    }
+
+    const compFound = companies.find((c: any) => c.id === profileCompanyId);
+    if (!compFound) {
+      return {
+        authenticated: false,
+        error: `L'entreprise associée au profil ("${profileCompanyId}") est introuvable.`,
+        statusCode: 400,
+      };
+    }
+
+    return {
+      authenticated: true,
+      user: {
+        id: isCapContractuel ? 'usr_caporal_contractuel_v2' : 'usr_admin',
+        nom: isCapContractuel ? 'Caporal Contractuel' : 'Lahcen (Administrateur)',
+        role: isCapContractuel ? 'caporal_contractuel' : 'admin',
+        company_id: profileCompanyId,
+      },
+      supabaseClient: isSupabaseConfiguredServer ? getSupabaseClientForRequest(token) : createLocalDbClient(),
+    };
+  }
+
+  if (!isThreePartJwt(token)) {
+    return { authenticated: false, error: 'Jeton de session invalide ou rôle non autorisé.', statusCode: 401 };
+  }
+
+  if (!isSupabaseConfiguredServer) {
+    return { authenticated: false, error: 'Configuration Supabase absente sur le serveur.', statusCode: 500 };
+  }
+
+  try {
+    const client = getSupabaseClientForRequest(token);
+    const { data: { user }, error: authError } = await client.auth.getUser(token);
+    if (authError || !user) {
+      return { authenticated: false, error: 'Session invalide ou expirée.', statusCode: 401 };
+    }
+
+    const dbQueryClient = supabaseAdmin || client;
+    const { data: profile, error: profileError } = await dbQueryClient
+      .from('profiles')
+      .select('*')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (profileError || !profile) {
+      return { authenticated: false, error: 'Profil utilisateur introuvable.', statusCode: 403 };
+    }
+
+    const userEmail = (user.email || '').toLowerCase();
+    const isTariq = userEmail === 'tariq@caporal.com' || String((profile as any).username || '').toLowerCase() === 'tariq';
+    if (isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles') {
+      return { authenticated: false, error: 'Accès interdit : ce compte relève d’un autre module.', statusCode: 403 };
+    }
+
+    if (profile.actif === false) {
+      return { authenticated: false, error: 'Compte utilisateur désactivé.', statusCode: 403 };
+    }
+
+    if (profile.role !== 'admin' && profile.role !== 'caporal_contractuel') {
+      return { authenticated: false, error: 'Accès interdit : rôle Caporal Contractuel ou Administrateur requis.', statusCode: 403 };
+    }
+
+    const profileCompanyId = (profile.company_id || '').trim();
+    if (!profileCompanyId) {
+      return { authenticated: false, error: 'Profil non rattaché à une entreprise.', statusCode: 400 };
+    }
+
+    const clientCompanyHeader = (req.headers['x-company-id'] as string || '').trim();
+    if (clientCompanyHeader && clientCompanyHeader !== profileCompanyId) {
+      return {
+        authenticated: false,
+        error: `Violation de cloisonnement : l'en-tête x-company-id ("${clientCompanyHeader}") ne correspond pas à l'entreprise du profil authentifié.`,
+        statusCode: 400,
+      };
+    }
+
+    return {
+      authenticated: true,
+      user: {
+        id: profile.id,
+        nom: profile.nom || (profile.role === 'admin' ? 'Administrateur' : 'Caporal Contractuel'),
+        role: profile.role === 'admin' ? 'admin' : 'caporal_contractuel',
+        company_id: profileCompanyId,
+      },
+      supabaseClient: client,
+    };
+  } catch (err: any) {
+    return { authenticated: false, error: 'Erreur authentification Supabase: ' + err.message, statusCode: 500 };
+  }
+}
+
 // Authentification pour tout utilisateur actif (Admin, Caporal Récolte ou Caporal Contractuelles)
 async function authenticateActiveUser(req: Request): Promise<{
   authenticated: boolean;
@@ -1662,7 +2986,7 @@ async function authenticateActiveUser(req: Request): Promise<{
   user?: {
     id: string;
     nom: string;
-    role: 'admin' | 'caporal' | 'caporal_contractuelles';
+    role: 'admin' | 'caporal' | 'caporal_contractuelles' | 'caporal_contractuel' | 'lecteur';
     company_id: string;
     domaines_autorises?: string[];
     serres_autorisees?: string[];
@@ -1683,7 +3007,9 @@ async function authenticateActiveUser(req: Request): Promise<{
     isDevTokensEnabled() &&
     (STATIC_ADMIN_DEV_TOKENS.has(token) ||
       STATIC_CAPORAL_DEV_TOKENS.has(token) ||
-      STATIC_CONTRACTUEL_DEV_TOKENS.has(token))
+      STATIC_CONTRACTUEL_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token) ||
+      STATIC_LECTEUR_DEV_TOKENS.has(token))
   ) {
     const profileCompanyId = 'cie_lahcen_pointeur';
     const clientCompanyHeader = (req.headers['x-company-id'] as string || '').trim();
@@ -1695,17 +3021,39 @@ async function authenticateActiveUser(req: Request): Promise<{
       };
     }
 
-    const role: 'admin' | 'caporal' | 'caporal_contractuelles' = STATIC_ADMIN_DEV_TOKENS.has(token)
+    const role: any = STATIC_ADMIN_DEV_TOKENS.has(token)
       ? 'admin'
-      : STATIC_CONTRACTUEL_DEV_TOKENS.has(token)
-        ? 'caporal_contractuelles'
-        : 'caporal';
+      : STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token)
+        ? 'caporal_contractuel'
+        : STATIC_CONTRACTUEL_DEV_TOKENS.has(token)
+          ? 'caporal_contractuelles'
+          : STATIC_LECTEUR_DEV_TOKENS.has(token)
+            ? 'lecteur'
+            : 'caporal';
 
     return {
       authenticated: true,
       user: {
-        id: role === 'admin' ? 'usr_admin' : role === 'caporal_contractuelles' ? 'usr_caporal_contractuel_1' : 'usr_caporal_1',
-        nom: role === 'admin' ? 'Lahcen (Administrateur)' : role === 'caporal_contractuelles' ? 'Caporal (Contractuelles)' : 'Brahim (Caporal)',
+        id:
+          role === 'admin'
+            ? 'usr_admin'
+            : role === 'caporal_contractuel'
+              ? 'usr_caporal_contractuel_v2'
+              : role === 'caporal_contractuelles'
+                ? 'usr_caporal_contractuel_1'
+                : role === 'lecteur'
+                  ? 'usr_lecteur'
+                  : 'usr_caporal_1',
+        nom:
+          role === 'admin'
+            ? 'Lahcen (Administrateur)'
+            : role === 'caporal_contractuel'
+              ? 'Caporal Contractuel'
+              : role === 'caporal_contractuelles'
+                ? 'Caporal (Contractuelles)'
+                : role === 'lecteur'
+                  ? 'Lecteur'
+                  : 'Brahim (Caporal)',
         role,
         company_id: profileCompanyId,
       },
@@ -1755,12 +3103,16 @@ async function authenticateActiveUser(req: Request): Promise<{
 
     const userEmail = (user.email || '').toLowerCase();
     const isTariq = userEmail === 'tariq@caporal.com' || String(profile.username || '').toLowerCase() === 'tariq';
-    const effectiveRole: 'admin' | 'caporal' | 'caporal_contractuelles' =
-      isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles'
-        ? (profile.role === 'admin' && !isTariq ? 'admin' : 'caporal_contractuelles')
-        : profile.role === 'admin'
-          ? 'admin'
-          : 'caporal';
+    const effectiveRole: any =
+      profile.role === 'caporal_contractuel' || profile.module_attribue === 'caporal_contractuel'
+        ? 'caporal_contractuel'
+        : isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles'
+          ? (profile.role === 'admin' && !isTariq ? 'admin' : 'caporal_contractuelles')
+          : profile.role === 'admin'
+            ? 'admin'
+            : profile.role === 'lecteur'
+              ? 'lecteur'
+              : 'caporal';
 
     return {
       authenticated: true,
@@ -3749,19 +5101,43 @@ async function findRealCompanyWorker(
   return null;
 }
 
-// 0. GET /api/ouvriers : Consultation des ouvriers de l'entreprise
+// 0. GET /api/ouvriers : Consultation des ouvriers de l'entreprise (Admin, Caporal Récolte, Caporal Contractuel, ou Lecteur)
 app.get('/api/ouvriers', async (req: Request, res: Response) => {
   try {
-    const auth = await authenticateCaporalOrAdmin(req);
+    let auth: any = await authenticateCaporalOrAdmin(req);
+    if (!auth.authenticated) {
+      const capContractuelAuth = await authenticateCaporalContractuelOrAdmin(req);
+      if (capContractuelAuth.authenticated) {
+        auth = capContractuelAuth;
+      } else {
+        const lecteurAuth = await authenticateActiveUser(req);
+        if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+          auth = lecteurAuth;
+        }
+      }
+    }
     if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
       return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
     }
     const companyId = auth.user.company_id;
-    const { data } = await auth.supabaseClient
+    const requestedCompanyId = req.query.companyId ? String(req.query.companyId).trim() : '';
+    if (requestedCompanyId && requestedCompanyId !== companyId) {
+      return res.status(403).json({ success: false, error: 'Accès refusé pour une autre entreprise.' });
+    }
+
+    const dbClient = supabaseAdmin || auth.supabaseClient;
+    const { data, error } = await dbClient
       .from('ouvriers')
       .select('*')
       .eq('company_id', companyId)
       .order('numero', { ascending: true });
+
+    if (isSupabaseConfiguredServer) {
+      if (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+      return res.json({ success: true, ouvriers: Array.isArray(data) ? data : [] });
+    }
 
     if (data && data.length > 0) {
       return res.json({ success: true, ouvriers: data });
@@ -5062,10 +6438,15 @@ async function authenticateContractuelCaporalOrAdmin(req: Request): Promise<{
     };
   }
 
-  if (isDevTokensEnabled() && STATIC_CAPORAL_DEV_TOKENS.has(token)) {
+  if (
+    isDevTokensEnabled() &&
+    (STATIC_CAPORAL_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token) ||
+      STATIC_LECTEUR_DEV_TOKENS.has(token))
+  ) {
     return {
       authenticated: false,
-      error: 'Action interdite : votre compte Caporal est affecté au module Récolte et ne possède pas d\'autorisation sur les Contractuelles.',
+      error: 'Action interdite : ce compte ne possède pas d\'autorisation sur ce module.',
       statusCode: 403,
     };
   }
@@ -6540,6 +7921,339 @@ app.post('/api/contractuels/sync', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('Erreur POST /api/contractuels/sync:', err);
     return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// =========================================================================
+// SECTION 5 : MODULE CAPORAL CONTRACTUEL (caporal_contractuel)
+// Strictement cloisonné par company_id & rôle caporal_contractuel / admin
+// =========================================================================
+
+app.post('/api/caporal-contractuel/ouvriers', async (req: Request, res: Response) => {
+  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const { nom, numero, telephone } = req.body || {};
+    const cleanNom = String(nom || '').trim();
+    if (!cleanNom) {
+      return res.status(400).json({ success: false, error: "Le nom complet de l'ouvrier est obligatoire." });
+    }
+
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const { data: existingList } = await actionClient
+      .from('ouvriers')
+      .select('id, numero, nom')
+      .eq('company_id', companyId);
+
+    const rows = Array.isArray(existingList) ? existingList : [];
+    const maxNum = rows.reduce((m: number, o: any) => Math.max(m, Number(o.numero) || 0), 0);
+    const finalNum = numero && Number(numero) > 0 ? Number(numero) : maxNum + 1;
+
+    if (rows.some((o: any) => Number(o.numero) === finalNum)) {
+      return res.status(409).json({
+        success: false,
+        error: `Le numéro ${finalNum} est déjà attribué dans cette entreprise.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const newWorker = {
+      id: `ouv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      company_id: companyId,
+      numero: finalNum,
+      nom: cleanNom,
+      actif: true,
+      telephone: telephone ? String(telephone).trim() : null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const { error: upsertErr } = await actionClient
+      .from('ouvriers')
+      .upsert(newWorker, { onConflict: 'id' });
+    if (upsertErr) {
+      return res.status(500).json({ success: false, error: upsertErr.message });
+    }
+
+    const db = readDB();
+    if (!db.ouvriers) db.ouvriers = [];
+    const existingIdx = db.ouvriers.findIndex((o: any) => o.id === newWorker.id);
+    const localWorker = { ...newWorker, telephone: newWorker.telephone || undefined, createdAt: nowIso };
+    if (existingIdx >= 0) db.ouvriers[existingIdx] = localWorker;
+    else db.ouvriers.push(localWorker);
+    writeDB(db);
+
+    return res.status(201).json({ success: true, ouvrier: newWorker });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur création ouvrier.' });
+  }
+});
+
+app.get('/api/caporal-contractuel/affectations-domaines', async (req: Request, res: Response) => {
+  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const { data, error } = await auth.supabaseClient
+      .from('ouvrier_domaine_affectations')
+      .select('*')
+      .eq('company_id', companyId);
+
+    if (!error && Array.isArray(data)) {
+      return res.json({ success: true, affectations_domaines: data });
+    }
+
+    const db = readDB();
+    const list = (db.ouvrier_domaine_affectations || []).filter(
+      (a: any) => a.company_id === companyId
+    );
+    return res.json({ success: true, affectations_domaines: list });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur lecture affectations.' });
+  }
+});
+
+app.post('/api/caporal-contractuel/affectations-domaines', async (req: Request, res: Response) => {
+  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const body = req.body || {};
+    const ouvrierId = String(body.ouvrier_id || '').trim();
+    const domaineId = String(body.domaine_id || '').trim();
+
+    if (!ouvrierId || !domaineId) {
+      return res.status(400).json({ success: false, error: 'ouvrier_id et domaine_id obligatoires.' });
+    }
+
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const { data: workerRow } = await actionClient
+      .from('ouvriers')
+      .select('id, numero, company_id')
+      .eq('id', ouvrierId)
+      .eq('company_id', companyId)
+      .maybeSingle();
+
+    if (!workerRow) {
+      return res.status(404).json({ success: false, error: 'Ouvrier introuvable dans cette entreprise.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const payload = {
+      id: body.id || `oda_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      company_id: companyId,
+      ouvrier_id: workerRow.id,
+      numero_ouvrier: Number(body.numero_ouvrier || workerRow.numero),
+      domaine_id: domaineId,
+      serre_ids: Array.isArray(body.serre_ids) ? body.serre_ids : [],
+      serre_noms: Array.isArray(body.serre_noms) ? body.serre_noms : [],
+      tache_id: body.tache_id || null,
+      prix_convenu:
+        body.prix_convenu !== undefined && body.prix_convenu !== null && body.prix_convenu !== ''
+          ? Math.round(Number(body.prix_convenu) * 100) / 100
+          : null,
+      actif: body.actif !== false,
+      source: body.source || 'manual',
+      created_by_id: auth.user.id,
+      created_by_nom: auth.user.nom,
+      created_at: body.created_at || nowIso,
+      updated_at: nowIso,
+    };
+
+    const { error } = await actionClient
+      .from('ouvrier_domaine_affectations')
+      .upsert(payload, { onConflict: 'id' });
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+
+    const db = readDB();
+    if (!db.ouvrier_domaine_affectations) db.ouvrier_domaine_affectations = [];
+    const idx = db.ouvrier_domaine_affectations.findIndex((a: any) => a.id === payload.id);
+    if (idx >= 0) db.ouvrier_domaine_affectations[idx] = payload;
+    else db.ouvrier_domaine_affectations.push(payload);
+    writeDB(db);
+
+    return res.json({ success: true, affectation: payload });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur sauvegarde affectation.' });
+  }
+});
+
+app.delete('/api/caporal-contractuel/affectations-domaines/:id', async (req: Request, res: Response) => {
+  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const affId = String(req.params.id || '').trim();
+    if (!affId) {
+      return res.status(400).json({ success: false, error: 'Identifiant affectation manquant.' });
+    }
+
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const { error } = await actionClient
+      .from('ouvrier_domaine_affectations')
+      .delete()
+      .eq('id', affId)
+      .eq('company_id', companyId);
+
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+
+    const db = readDB();
+    if (Array.isArray(db.ouvrier_domaine_affectations)) {
+      db.ouvrier_domaine_affectations = db.ouvrier_domaine_affectations.filter(
+        (a: any) => !(a.id === affId && (!a.company_id || a.company_id === companyId))
+      );
+      writeDB(db);
+    }
+
+    // Important: les pointages historiques ne sont JAMAIS supprimés lors du retrait d'une affectation.
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur suppression affectation.' });
+  }
+});
+
+app.post('/api/caporal-contractuel/pointages-batch', async (req: Request, res: Response) => {
+  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const { date, domaine_id, serre_ids, serre_noms, tache_id, prix, workers } = req.body || {};
+
+    if (!date || !domaine_id || !Array.isArray(workers) || workers.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Paramètres invalides (date, domaine_id et workers requis).',
+      });
+    }
+
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const { data: companyOuvriers } = await actionClient
+      .from('ouvriers')
+      .select('id, numero, nom, actif, company_id')
+      .eq('company_id', companyId);
+
+    const workerMap = new Map(
+      (Array.isArray(companyOuvriers) ? companyOuvriers : [])
+        .filter((o: any) => o.actif !== false)
+        .map((o: any) => [o.id, o])
+    );
+
+    const serreIdsArr = Array.isArray(serre_ids) ? serre_ids.filter(Boolean) : [];
+    const serreNomsArr = Array.isArray(serre_noms) ? serre_noms.filter(Boolean) : [];
+    const serreIdVal = serreIdsArr.length > 0 ? serreIdsArr.join(',') : null;
+    const serreNomVal = serreNomsArr.length > 0 ? serreNomsArr.join('+') : null;
+
+    const now = new Date();
+    const heure = now.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const createdPtgs: any[] = [];
+    const createdAffs: any[] = [];
+    const skipped: any[] = [];
+
+    for (let i = 0; i < workers.length; i++) {
+      const wInput = workers[i];
+      const wId = String(wInput?.ouvrier_id || wInput?.ouvrierId || '').trim();
+      const ouvrier: any = workerMap.get(wId);
+      if (!ouvrier) {
+        skipped.push({ ouvrier_id: wId, reason: 'Ouvrier introuvable, inactif ou hors entreprise.' });
+        continue;
+      }
+
+      const rawPrix = wInput?.prix !== undefined ? wInput.prix : prix;
+      const numericPrix =
+        rawPrix !== undefined && rawPrix !== null && Number.isFinite(Number(rawPrix))
+          ? Math.round(Number(rawPrix) * 100) / 100
+          : null;
+      const ts = now.getTime() + i;
+
+      const ptgRow = {
+        id: `ptg_${ts}_${Math.random().toString(36).slice(2, 6)}`,
+        company_id: companyId,
+        ouvrier_id: ouvrier.id,
+        numero_ouvrier: ouvrier.numero,
+        date,
+        present: true,
+        tache_id: tache_id || null,
+        domaine_id,
+        serre_id: serreIdVal,
+        serre_nom: serreNomVal,
+        heure,
+        timestamp: ts,
+        prix: numericPrix,
+        tarif_excep: numericPrix,
+        remuneration: numericPrix,
+        created_by_id: auth.user.id,
+        created_by_nom: auth.user.nom,
+        source_role: auth.user.role,
+      };
+
+      const { error: ptgErr } = await actionClient
+        .from('pointages')
+        .upsert(ptgRow, { onConflict: 'id' });
+      if (ptgErr) {
+        skipped.push({ ouvrier_id: wId, reason: ptgErr.message });
+        continue;
+      }
+      createdPtgs.push(ptgRow);
+
+      if (tache_id) {
+        const affRow = {
+          id: `aff_${ts}_${Math.random().toString(36).slice(2, 6)}`,
+          company_id: companyId,
+          ouvrier_id: ouvrier.id,
+          numero_ouvrier: ouvrier.numero,
+          tache_id,
+          domaine_id,
+          serre_id: serreIdVal,
+          serre_nom: serreNomVal,
+          date,
+          timestamp: ts,
+          prix: numericPrix,
+          tarif_excep: numericPrix,
+          remuneration: numericPrix,
+          created_by_id: auth.user.id,
+          created_by_nom: auth.user.nom,
+          source_role: auth.user.role,
+        };
+        const { error: affErr } = await actionClient
+          .from('affectations')
+          .upsert(affRow, { onConflict: 'id' });
+        if (!affErr) {
+          createdAffs.push(affRow);
+        }
+      }
+    }
+
+    return res.json({
+      success: createdPtgs.length > 0,
+      created_count: createdPtgs.length,
+      affectations_count: createdAffs.length,
+      skipped_count: skipped.length,
+      pointages: createdPtgs,
+      affectations: createdAffs,
+      skipped,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur pointage simultané.' });
   }
 });
 

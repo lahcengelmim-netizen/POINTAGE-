@@ -70,17 +70,27 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const userEmail = (authUser?.email || '').toLowerCase();
       const isTariq = userEmail === 'tariq@caporal.com' || String(profile.username || '').toLowerCase() === 'tariq';
+      const isCaporalContractuelNew =
+        !isTariq &&
+        (profile.role === 'caporal_contractuel' || profile.module_attribue === 'caporal_contractuel');
       const isContractuel =
-        profile.role === 'caporal_contractuelles' ||
-        profile.module_attribue === 'contractuelles' ||
-        isTariq;
+        !isCaporalContractuelNew &&
+        (profile.role === 'caporal_contractuelles' ||
+          profile.module_attribue === 'contractuelles' ||
+          isTariq);
 
-      const assignedModule = isContractuel ? 'contractuelles' : (profile.module_attribue || 'recolte');
-      const assignedRole = isTariq
-        ? 'caporal_contractuelles'
+      const assignedModule = isCaporalContractuelNew
+        ? 'caporal_contractuel'
         : isContractuel
-        ? (profile.role === 'admin' ? 'admin' : 'caporal_contractuelles')
-        : (profile.role || 'caporal');
+          ? 'contractuelles'
+          : (profile.module_attribue || 'recolte');
+      const assignedRole = isCaporalContractuelNew
+        ? 'caporal_contractuel'
+        : isTariq
+          ? 'caporal_contractuelles'
+          : isContractuel
+            ? (profile.role === 'admin' ? 'admin' : 'caporal_contractuelles')
+            : (profile.role || 'caporal');
 
       const userAcc: UserAccount = {
         id: profile.id,

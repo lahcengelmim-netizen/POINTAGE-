@@ -52,10 +52,11 @@ import {
 } from '../utils/paiementExporter';
 
 export interface PermittedSyncScope {
-  role: 'admin' | 'caporal' | 'caporal_contractuelles';
+  role: 'admin' | 'caporal' | 'caporal_contractuelles' | 'caporal_contractuel' | 'lecteur';
   isTariqOrContractuel: boolean;
   isAdmin: boolean;
   allowedCoreTables: Set<string>;
+  allowedCorePushTables: Set<string>;
   canSyncPointage: boolean;
   canSyncReferentiels: boolean;
   canSyncGazoil: boolean;
@@ -69,10 +70,14 @@ export interface PermittedSyncScope {
 export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncScope {
   const usernameLower = String(user?.username || '').trim().toLowerCase();
   const isTariq = usernameLower === 'tariq';
+  const isCaporalContractuelRole =
+    user?.role === 'caporal_contractuel' ||
+    user?.module_attribue === 'caporal_contractuel';
   const isContractuel =
-    isTariq ||
-    user?.role === 'caporal_contractuelles' ||
-    user?.module_attribue === 'contractuelles';
+    !isCaporalContractuelRole &&
+    (isTariq ||
+      user?.role === 'caporal_contractuelles' ||
+      user?.module_attribue === 'contractuelles');
 
   if (!user) {
     return {
@@ -80,7 +85,43 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       isTariqOrContractuel: true,
       isAdmin: false,
       allowedCoreTables: new Set<string>(),
+      allowedCorePushTables: new Set<string>(),
       canSyncPointage: false,
+      canSyncReferentiels: false,
+      canSyncGazoil: false,
+      canSyncRecolte: false,
+      canSyncSupplementaires: false,
+      canSyncContractuels: false,
+      canSyncStock: false,
+      canSyncPaiement: false,
+    };
+  }
+
+  if (isCaporalContractuelRole) {
+    return {
+      role: 'caporal_contractuel',
+      isTariqOrContractuel: false,
+      isAdmin: false,
+      allowedCoreTables: new Set([
+        'companies',
+        'domaines',
+        'serres',
+        'ouvriers',
+        'taches',
+        'pointages',
+        'affectations',
+        'tache_serres',
+        'ouvrier_domaine_affectations',
+      ]),
+      allowedCorePushTables: new Set([
+        'ouvriers',
+        'taches',
+        'pointages',
+        'affectations',
+        'tache_serres',
+        'ouvrier_domaine_affectations',
+      ]),
+      canSyncPointage: true,
       canSyncReferentiels: false,
       canSyncGazoil: false,
       canSyncRecolte: false,
@@ -96,14 +137,49 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       role: 'caporal_contractuelles',
       isTariqOrContractuel: true,
       isAdmin: false,
-      // Contractuels : uniquement domaines & serres en lecture + module contractuelles
+      // Contractuels (Tariq) : uniquement domaines & serres en lecture + module contractuelles
       allowedCoreTables: new Set(['domaines', 'serres']),
+      allowedCorePushTables: new Set<string>(),
       canSyncPointage: false,
       canSyncReferentiels: false,
       canSyncGazoil: false,
       canSyncRecolte: false,
       canSyncSupplementaires: false,
       canSyncContractuels: true,
+      canSyncStock: false,
+      canSyncPaiement: false,
+    };
+  }
+
+  if (user.role === 'lecteur') {
+    return {
+      role: 'lecteur',
+      isTariqOrContractuel: false,
+      isAdmin: false,
+      // Lecteur (Read-Only) : lecture uniquement, aucune mutation/push autorisée
+      allowedCoreTables: new Set([
+        'companies',
+        'domaines',
+        'serres',
+        'ouvriers',
+        'taches',
+        'pointages',
+        'affectations',
+        'tache_serres',
+        'ouvrier_domaine_affectations',
+        'recolte_entries',
+        'heures_supplementaires',
+        'taches_supplementaires',
+        'gazoil_config',
+        'gazoil_mouvements',
+      ]),
+      allowedCorePushTables: new Set<string>(),
+      canSyncPointage: false,
+      canSyncReferentiels: false,
+      canSyncGazoil: false,
+      canSyncRecolte: false,
+      canSyncSupplementaires: false,
+      canSyncContractuels: false,
       canSyncStock: false,
       canSyncPaiement: false,
     };
@@ -116,6 +192,7 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       isAdmin: false,
       // Caporal Récolte : référentiels lecture + récolte + heures/tâches supp
       allowedCoreTables: new Set([
+        'companies',
         'domaines',
         'serres',
         'ouvriers',
@@ -124,6 +201,7 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
         'heures_supplementaires',
         'taches_supplementaires',
       ]),
+      allowedCorePushTables: new Set<string>(),
       canSyncPointage: false,
       canSyncReferentiels: false,
       canSyncGazoil: false,
@@ -149,9 +227,23 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       'pointages',
       'affectations',
       'tache_serres',
+      'ouvrier_domaine_affectations',
       'recolte_entries',
       'heures_supplementaires',
       'taches_supplementaires',
+      'gazoil_config',
+      'gazoil_mouvements',
+    ]),
+    allowedCorePushTables: new Set([
+      'companies',
+      'domaines',
+      'serres',
+      'ouvriers',
+      'taches',
+      'pointages',
+      'affectations',
+      'tache_serres',
+      'ouvrier_domaine_affectations',
       'gazoil_config',
       'gazoil_mouvements',
     ]),
@@ -284,23 +376,7 @@ async function executeBidirectionalSync(options: GlobalSyncOptions): Promise<Glo
   migrateLegacySyncQueue();
 
   const sbClient = options.supabaseClient ?? (isSupabaseConfigured ? supabase : null);
-  const supaPushAllowedTables = new Set<string>();
-  if (scope.canSyncPointage) {
-    supaPushAllowedTables.add('pointages');
-    supaPushAllowedTables.add('affectations');
-    supaPushAllowedTables.add('tache_serres');
-  }
-  if (scope.canSyncReferentiels) {
-    supaPushAllowedTables.add('companies');
-    supaPushAllowedTables.add('domaines');
-    supaPushAllowedTables.add('serres');
-    supaPushAllowedTables.add('ouvriers');
-    supaPushAllowedTables.add('taches');
-  }
-  if (scope.canSyncGazoil) {
-    supaPushAllowedTables.add('gazoil_config');
-    supaPushAllowedTables.add('gazoil_mouvements');
-  }
+  const supaPushAllowedTables = new Set<string>(scope.allowedCorePushTables);
 
   // 2. PHASE PUSH : vider les outboxes autorisées AVANT toute hydratation distante
   if (sbClient && supaPushAllowedTables.size > 0) {

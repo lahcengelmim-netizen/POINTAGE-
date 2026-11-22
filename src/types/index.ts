@@ -43,6 +43,7 @@ export interface Tache {
 
 export interface Domaine {
   id: string; // ex: 'dom_d1', 'dom_d2'
+  company_id?: string;
   nom: string; // ex: 'D1', 'D2', 'D3', 'D4', 'D5'
   ordre: number; // 1, 2, 3...
 }
@@ -60,6 +61,13 @@ export interface Pointage {
   serre_nom?: string | null; // Nom de la serre affectée
   heure: string; // Format HH:MM:SS
   timestamp: number;
+  prix?: number | null;
+  tarif_excep?: number | null;
+  remuneration?: number | null;
+  created_by_id?: string | null;
+  created_by_nom?: string | null;
+  created_by_role?: string | null;
+  source_role?: string | null;
 }
 
 /**
@@ -78,6 +86,44 @@ export interface AffectationTache {
   serres_noms?: string[];
   date: string; // Format ISO YYYY-MM-DD
   timestamp: number;
+  prix?: number | null;
+  tarif_excep?: number | null;
+  remuneration?: number | null;
+  created_by_id?: string | null;
+  created_by_nom?: string | null;
+  created_by_role?: string | null;
+  source_role?: string | null;
+}
+
+/**
+ * Affectation permanente multi-domaines d'un ouvrier (Caporal Contractuel / Admin)
+ * Permet à un même ouvrier d'avoir des affectations et prix distincts dans D002, D003, D005...
+ * sans jamais créer de doublon d'OuvrierID ni altérer l'historique des pointages.
+ */
+export interface OuvrierDomaineAffectation {
+  id: string;
+  company_id: string;
+  ouvrier_id: string;
+  numero_ouvrier: number;
+  nom_ouvrier?: string;
+  domaine_id: string;
+  serre_id?: string | null;
+  serre_nom?: string | null;
+  serre_ids?: string[];
+  serre_noms?: string[];
+  serres_ids?: string[];
+  serres_noms?: string[];
+  tache_id?: string | null;
+  tache_code?: string | null;
+  tache_nom?: string | null;
+  prix_convenu?: number | null;
+  prix?: number | null;
+  source?: 'manual' | 'excel_import';
+  actif: boolean;
+  created_by_id?: string | null;
+  created_by_nom?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TacheSerreConfig {
@@ -201,7 +247,12 @@ export interface GazoilConfig {
 
 // ------------------------- MULTI-COMPTES & RÔLES -------------------------
 
-export type UserRole = 'admin' | 'caporal' | 'caporal_contractuelles' | 'lecteur';
+export type UserRole =
+  | 'admin'
+  | 'caporal'
+  | 'caporal_contractuelles'
+  | 'caporal_contractuel'
+  | 'lecteur';
 
 export interface UserAccount {
   id: string;
@@ -210,7 +261,7 @@ export interface UserAccount {
   role: UserRole;
   company_id: string; // ID de l'entreprise rattachée
   permissions?: any; // Permissions JSONB
-  module_attribue?: 'recolte' | 'contractuelles' | 'all'; // Module dédié pour le Caporal
+  module_attribue?: 'recolte' | 'contractuelles' | 'caporal_contractuel' | 'all'; // Module dédié pour le Caporal
   domaines_autorises?: string[]; // Domaines autorisés pour le Caporal
   serres_autorisees?: string[]; // Serres autorisées
   passwordHash?: string; // Hachage salé (local dev)
@@ -256,6 +307,10 @@ export interface RecolteEntry {
   updated_at?: string; // Horodatage ISO dernière modification
   updated_by_id?: string;
   sync_status?: 'synced' | 'pending'; // État de synchronisation réseau
+  import_source?: 'manual' | 'photo_ocr'; // Origine de la saisie
+  import_batch_id?: string; // Identifiant unique du lot d'import confirmé
+  photo_content_signature?: string; // Signature métier SHA-256 principale du carnet
+  photo_raw_hash?: string; // Empreinte SHA-256 brute complémentaire des fichiers photos
 }
 
 export interface RecolteFilter {

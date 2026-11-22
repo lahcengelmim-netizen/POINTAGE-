@@ -41,7 +41,8 @@ async function getModalAuthHeaders(): Promise<HeadersInit> {
   if (!import.meta.env.VITE_SUPABASE_URL) {
     const u = getCurrentUser();
     if (u?.role === 'lecteur') headers['Authorization'] = 'Bearer dev_lecteur_token';
-    else if (u?.role === 'caporal_contractuelles') headers['Authorization'] = 'Bearer dev_caporal_contractuel_token';
+    else if (u?.role === 'caporal_contractuel') headers['Authorization'] = 'Bearer dev_caporal_contractuel_v2_token';
+    else if (u?.role === 'caporal_contractuelles') headers['Authorization'] = 'Bearer dev_contractuel_token';
     else if (u?.role === 'caporal') headers['Authorization'] = 'Bearer dev_caporal_token';
     else headers['Authorization'] = 'Bearer dev_admin_token';
   }
@@ -130,11 +131,13 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
             role,
             telephone: telephone.trim() || undefined,
             module_attribue:
-              role === 'caporal_contractuelles'
-                ? 'contractuelles'
-                : role === 'caporal'
-                ? 'recolte'
-                : 'all',
+              role === 'caporal_contractuel'
+                ? 'caporal_contractuel'
+                : role === 'caporal_contractuelles'
+                  ? 'contractuelles'
+                  : role === 'caporal'
+                    ? 'recolte'
+                    : 'all',
           }),
         });
         const data = await res.json();
@@ -249,6 +252,7 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
   const getRoleBadge = (r: UserRole) => {
     if (r === 'admin') return { label: 'Admin', icon: '👑', bg: 'bg-amber-100 text-amber-900', iconBg: 'bg-amber-100 text-amber-800' };
     if (r === 'lecteur') return { label: 'Lecteur', icon: '👁️', bg: 'bg-sky-100 text-sky-900', iconBg: 'bg-sky-100 text-sky-800' };
+    if (r === 'caporal_contractuel') return { label: 'Cap. Contractuel', icon: '📝', bg: 'bg-teal-100 text-teal-900', iconBg: 'bg-teal-100 text-teal-800' };
     if (r === 'caporal_contractuelles') return { label: 'Cap. Contract.', icon: '📋', bg: 'bg-indigo-100 text-indigo-900', iconBg: 'bg-indigo-100 text-indigo-800' };
     return { label: 'Caporal', icon: '🌾', bg: 'bg-emerald-100 text-emerald-900', iconBg: 'bg-emerald-100 text-emerald-800' };
   };
@@ -305,6 +309,7 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
           <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-[11px] text-emerald-900 space-y-1">
             <span className="font-black text-emerald-950 block">Règles d'accès :</span>
             <p>• <strong>Administrateur :</strong> Accès total.</p>
+            <p>• <strong>Caporal Contractuel :</strong> Ouvriers partagés, multi-domaines, import Excel & pointage simultané.</p>
             <p>• <strong>Caporal Récolte / Contractuelles :</strong> Accès terrain limité à son module.</p>
             <p>• <strong>Lecteur :</strong> Consultation complète en lecture seule (aucune écriture).</p>
           </div>
@@ -394,6 +399,7 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
                     className="w-full bg-white border border-slate-300 rounded-xl p-2 font-bold text-slate-800 outline-none focus:border-emerald-600 text-xs"
                   >
                     <option value="caporal">🌾 Caporal (Module Récolte seul)</option>
+                    <option value="caporal_contractuel">📝 Caporal Contractuel (Pointage & Import Excel)</option>
                     <option value="caporal_contractuelles">📋 Caporal Contractuelles</option>
                     <option value="lecteur">👁️ Lecteur (Lecture seule)</option>
                     <option value="admin">👑 Administrateur (Accès complet)</option>

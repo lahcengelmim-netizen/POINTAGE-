@@ -26,6 +26,7 @@ import { HeuresSupplementairesView } from './components/HeuresSupplementairesVie
 import { TachesSupplementairesView } from './components/TachesSupplementairesView';
 import { SupplementairesAdminModule } from './components/Supplementaires/SupplementairesAdminModule';
 import { ContractuellesModule } from './components/Contractuelles/ContractuellesModule';
+import { CaporalContractuelWorkspace } from './components/CaporalContractuel/CaporalContractuelWorkspace';
 import { ExportPaiementView } from './components/ExportPaiementView';
 import { useUser } from './context/UserContext';
 import { syncBidirectionalAll } from './services/globalSyncService';
@@ -101,20 +102,32 @@ export default function App() {
     updateRecolte,
     deleteRecolte,
     syncRecolte,
+    // Caporal Contractuel
+    ouvrierDomaineAffectations,
+    saveOuvrierDomaineAffectation,
+    deleteOuvrierDomaineAffectation,
+    addCaporalContractuelOuvrier,
+    batchSimultaneousPointage,
   } = useAgriPointage();
 
-  const { user, loading } = useUser();
+  const { user, loading, isReadOnly } = useUser();
 
   const activeUser = user || currentUser;
 
-  const [activeScreen, setActiveScreen] = useState<ActiveScreen>(() => {
-    if (
-      activeUser.role === 'caporal_contractuelles' ||
+  const isCaporalContractuelNew =
+    activeUser.role === 'caporal_contractuel' ||
+    activeUser.module_attribue === 'caporal_contractuel';
+  const isCaporalContractuel =
+    !isCaporalContractuelNew &&
+    (activeUser.role === 'caporal_contractuelles' ||
       activeUser.module_attribue === 'contractuelles' ||
-      activeUser.username === 'tariq'
-    ) {
-      return 'contractuelles';
-    }
+      activeUser.username === 'tariq');
+  const isCaporal = activeUser.role === 'caporal' && !isCaporalContractuel && !isCaporalContractuelNew;
+  const isAnyCaporal = isCaporal || isCaporalContractuel || isCaporalContractuelNew;
+
+  const [activeScreen, setActiveScreen] = useState<ActiveScreen>(() => {
+    if (isCaporalContractuelNew) return 'caporal_contractuel';
+    if (isCaporalContractuel) return 'contractuelles';
     return activeUser.role === 'caporal' ? 'recolte' : 'pointage';
   });
   const [showHelpModal, setShowHelpModal] = useState<boolean>(false);
@@ -122,26 +135,24 @@ export default function App() {
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
   const [adminRecolteSubMode, setAdminRecolteSubMode] = useState<'dashboard' | 'saisie'>('dashboard');
 
-  const isCaporalContractuel =
-    activeUser.role === 'caporal_contractuelles' ||
-    activeUser.module_attribue === 'contractuelles' ||
-    activeUser.username === 'tariq';
-  const isCaporal = activeUser.role === 'caporal' && !isCaporalContractuel;
-  const isAnyCaporal = isCaporal || isCaporalContractuel;
-
   // RÈGLE D'AUTORISATION STRICTE :
-  // - Le caporal Contractuelles a accès UNIQUEMENT à 'contractuelles'.
+  // - Le Caporal Contractuel (caporal_contractuel) a accès UNIQUEMENT à 'caporal_contractuel'.
+  // - Le caporal Contractuelles (Tariq) a accès UNIQUEMENT à 'contractuelles'.
   // - Le caporal Récolte a accès aux modules 'recolte', 'heures_supp', et 'taches_supp'.
   // - S'ils tentent d'accéder à un écran non autorisé, les rediriger vers leur écran respectif.
   useEffect(() => {
-    if (isCaporalContractuel) {
+    if (isCaporalContractuelNew) {
+      if (activeScreen !== 'caporal_contractuel') {
+        setActiveScreen('caporal_contractuel');
+      }
+    } else if (isCaporalContractuel) {
       if (activeScreen !== 'contractuelles') {
         setActiveScreen('contractuelles');
       }
     } else if (isCaporal && !['recolte', 'heures_supp', 'taches_supp'].includes(activeScreen)) {
       setActiveScreen('recolte');
     }
-  }, [isCaporalContractuel, isCaporal, activeScreen]);
+  }, [isCaporalContractuelNew, isCaporalContractuel, isCaporal, activeScreen]);
 
   // Synchronisation bidirectionnelle globale (session, reconnexion réseau, retour premier plan, intervalle)
   // Respecte strictement le cloisonnement company_id et les permissions par rôle (Admin / Caporal / Contractuelles).
@@ -255,7 +266,9 @@ export default function App() {
         <main className="flex-1 p-3 overflow-y-auto">
           {/* ===================== ÉCRAN RÉCOLTE ===================== */}
           {activeScreen === 'recolte' && (
-            isCaporalContractuel ? (
+            isCaporalContractuelNew ? (
+              <AccessDeniedScreen isCaporalContractuelNew onGoToRecolte={() => setActiveScreen('caporal_contractuel')} />
+            ) : isCaporalContractuel ? (
               <AccessDeniedScreen isContractuel onGoToRecolte={() => setActiveScreen('contractuelles')} />
             ) : (
             <>
@@ -273,6 +286,23 @@ export default function App() {
                   onUpdateRecolte={updateRecolte}
                   onDeleteRecolte={deleteRecolte}
                   onSync={syncRecolte}
+                />
+              ) : isReadOnly ? (
+                // Vue Lecture seule (rôle lecteur) : Tableau de bord en consultation uniquement
+                <RecolteAdminDashboard
+                  recoltes={allRecoltes}
+                  serres={serres}
+                  domaines={domaines}
+                  ouvriers={allOuvriers}
+                  users={users}
+                  currentUser={activeUser}
+                  selectedDate={selectedDate}
+                  onSelectDate={setSelectedDate}
+                  onSaveSerre={saveSerre}
+                  onDeleteSerre={deleteSerre}
+                  onToggleSerreActif={toggleSerreActif}
+                  onDeleteRecolte={deleteRecolte}
+                  isReadOnly={true}
                 />
               ) : (
                 // Vue Administrateur : Choix entre Supervision / Dashboard et Saisie de terrain
@@ -309,12 +339,16 @@ export default function App() {
                       domaines={domaines}
                       ouvriers={allOuvriers}
                       users={users}
+                      currentUser={activeUser}
                       selectedDate={selectedDate}
                       onSelectDate={setSelectedDate}
+                      onAddRecolte={addRecolte}
+                      onSync={syncRecolte}
                       onSaveSerre={saveSerre}
                       onDeleteSerre={deleteSerre}
                       onToggleSerreActif={toggleSerreActif}
                       onDeleteRecolte={deleteRecolte}
+                      isReadOnly={false}
                     />
                   ) : (
                     <RecolteCaporal
@@ -339,34 +373,62 @@ export default function App() {
 
           {/* ===================== ÉCRAN HEURES SUPPLÉMENTAIRES ===================== */}
           {activeScreen === 'heures_supp' && (
-            <HeuresSupplementairesView
-              currentUser={activeUser}
-              allOuvriers={allOuvriers}
-              taches={taches}
-              domaines={domaines}
-              serres={serres}
-              selectedDate={selectedDate}
-              onSelectDate={setSelectedDate}
-            />
+            isCaporalContractuelNew || isCaporalContractuel ? (
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : 'contractuelles')}
+              />
+            ) : (
+              <HeuresSupplementairesView
+                currentUser={activeUser}
+                allOuvriers={allOuvriers}
+                taches={taches}
+                domaines={domaines}
+                serres={serres}
+                selectedDate={selectedDate}
+                onSelectDate={setSelectedDate}
+              />
+            )
           )}
 
           {/* ===================== ÉCRAN TÂCHES SUPPLÉMENTAIRES ===================== */}
           {activeScreen === 'taches_supp' && (
-            <TachesSupplementairesView
-              currentUser={activeUser}
-              allOuvriers={allOuvriers}
-              taches={taches}
-              domaines={domaines}
-              serres={serres}
-              selectedDate={selectedDate}
-              onSelectDate={setSelectedDate}
-            />
+            isCaporalContractuelNew || isCaporalContractuel ? (
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : 'contractuelles')}
+              />
+            ) : (
+              <TachesSupplementairesView
+                currentUser={activeUser}
+                allOuvriers={allOuvriers}
+                taches={taches}
+                domaines={domaines}
+                serres={serres}
+                selectedDate={selectedDate}
+                onSelectDate={setSelectedDate}
+              />
+            )
           )}
 
           {/* ===================== ÉCRANS ADMINISTRATIFS (RÉSERVÉS ADMIN) ===================== */}
           {activeScreen === 'pointage' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() =>
+                  setActiveScreen(
+                    isCaporalContractuelNew
+                      ? 'caporal_contractuel'
+                      : isCaporalContractuel
+                        ? 'contractuelles'
+                        : 'recolte'
+                  )
+                }
+              />
             ) : (
               <PointageMatin
                 activeOuvriers={activeOuvriers}
@@ -397,7 +459,11 @@ export default function App() {
 
           {activeScreen === 'taches' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <EcranTaches
                 taches={taches}
@@ -419,7 +485,11 @@ export default function App() {
 
           {activeScreen === 'absences' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <AbsencesView
                 absents={absents}
@@ -436,9 +506,41 @@ export default function App() {
             )
           )}
 
+          {/* ===================== ÉCRAN CAPORAL CONTRACTUEL (NOUVEAU RÔLE DÉDIÉ) ===================== */}
+          {activeScreen === 'caporal_contractuel' && (
+            isCaporalContractuel || isCaporal ? (
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
+            ) : (
+              <CaporalContractuelWorkspace
+                companyId={currentCompany.id}
+                selectedDate={selectedDate}
+                onSelectDate={setSelectedDate}
+                allOuvriers={allOuvriers}
+                activeOuvriers={activeOuvriers}
+                domaines={domaines}
+                defaultDomaineId={defaultDomaineId}
+                serres={serres}
+                taches={taches}
+                pointages={pointages}
+                affectations={affectations}
+                ouvrierDomaineAffectations={ouvrierDomaineAffectations}
+                currentUser={activeUser}
+                onAddOuvrier={addCaporalContractuelOuvrier}
+                onSaveAffectation={saveOuvrierDomaineAffectation}
+                onDeleteAffectation={deleteOuvrierDomaineAffectation}
+                onBatchSimultaneousPointage={batchSimultaneousPointage}
+              />
+            )
+          )}
+
           {/* ===================== ÉCRAN CONTRACTUELLES (NOUVEAU MODULE INDÉPENDANT) ===================== */}
           {activeScreen === 'contractuelles' && (
-            isCaporal && !isCaporalContractuel ? (
+            isCaporalContractuelNew ? (
+              <AccessDeniedScreen isCaporalContractuelNew onGoToRecolte={() => setActiveScreen('caporal_contractuel')} />
+            ) : isCaporal && !isCaporalContractuel ? (
               <AccessDeniedScreen onGoToRecolte={() => setActiveScreen('recolte')} />
             ) : (
               <ContractuellesModule
@@ -455,7 +557,11 @@ export default function App() {
           {/* ===================== ÉCRAN STOCK PRO (RÉSERVÉ ADMIN) ===================== */}
           {activeScreen === 'stock' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <StockProDashboard
                 currentUser={activeUser}
@@ -467,7 +573,11 @@ export default function App() {
           {/* ===================== ÉCRAN SUPPLÉMENTAIRES (RÉSERVÉ ADMIN) ===================== */}
           {activeScreen === 'supplementaires' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <SupplementairesAdminModule
                 currentUser={activeUser}
@@ -486,7 +596,8 @@ export default function App() {
             isAnyCaporal ? (
               <AccessDeniedScreen
                 isContractuel={isCaporalContractuel}
-                onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
               />
             ) : (
               <ExportPaiementView
@@ -507,7 +618,11 @@ export default function App() {
 
           {activeScreen === 'gazoil' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <SuiviGazoil
                 companyName={currentCompany.nom}
@@ -525,7 +640,11 @@ export default function App() {
 
           {activeScreen === 'recap' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <RecapWhatsApp
                 recapText={recapWhatsAppText}
@@ -541,7 +660,11 @@ export default function App() {
 
           {activeScreen === 'gestion' && (
             isAnyCaporal ? (
-              <AccessDeniedScreen isContractuel={isCaporalContractuel} onGoToRecolte={() => setActiveScreen(isCaporalContractuel ? 'contractuelles' : 'recolte')} />
+              <AccessDeniedScreen
+                isContractuel={isCaporalContractuel}
+                isCaporalContractuelNew={isCaporalContractuelNew}
+                onGoToRecolte={() => setActiveScreen(isCaporalContractuelNew ? 'caporal_contractuel' : isCaporalContractuel ? 'contractuelles' : 'recolte')}
+              />
             ) : (
               <GestionPatron
                 currentCompany={currentCompany}
@@ -561,17 +684,19 @@ export default function App() {
             )
           )}
 
-          {/* Accès direct sécurisé à l'outil de sauvetage intégral */}
-          <div className="mt-4 pt-3 border-t border-slate-200/80 pb-2">
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('lahcen:open-recovery'))}
-              className="w-full py-2 px-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 font-black text-[11px] rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer"
-            >
-              <Database className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-              <span>RÉCUPÉRATION DES DONNÉES — MODE SÉCURISÉ</span>
-            </button>
-          </div>
+          {/* Accès direct sécurisé à l'outil de sauvetage intégral (masqué pour caporal_contractuel) */}
+          {!isCaporalContractuelNew && (
+            <div className="mt-4 pt-3 border-t border-slate-200/80 pb-2">
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('lahcen:open-recovery'))}
+                className="w-full py-2 px-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 font-black text-[11px] rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>RÉCUPÉRATION DES DONNÉES — MODE SÉCURISÉ</span>
+              </button>
+            </div>
+          )}
         </main>
 
         {/* Bouton Flottant d'Aide & Guide de test (pour Administrateur) */}
@@ -620,7 +745,9 @@ export default function App() {
           companyName={currentCompany.nom}
           onLoginSuccess={(user) => {
             switchUser(user);
-            if (user.role === 'caporal_contractuelles' || user.module_attribue === 'contractuelles') {
+            if (user.role === 'caporal_contractuel' || user.module_attribue === 'caporal_contractuel') {
+              setActiveScreen('caporal_contractuel');
+            } else if (user.role === 'caporal_contractuelles' || user.module_attribue === 'contractuelles') {
               setActiveScreen('contractuelles');
             } else if (user.role === 'caporal') {
               setActiveScreen('recolte');
@@ -635,7 +762,13 @@ export default function App() {
           onSelectScreen={setActiveScreen}
           absentsCount={stats.restants}
           gazoilAlert={gazoilStatus.isStockBas}
-          currentUserRole={isCaporalContractuel ? 'caporal_contractuelles' : activeUser.role}
+          currentUserRole={
+            isCaporalContractuelNew
+              ? 'caporal_contractuel'
+              : isCaporalContractuel
+                ? 'caporal_contractuelles'
+                : activeUser.role
+          }
           currentUserModule={activeUser.module_attribue}
           onOpenAccountModal={() => setShowLoginModal(true)}
         />
@@ -650,9 +783,11 @@ export default function App() {
 function AccessDeniedScreen({
   onGoToRecolte,
   isContractuel = false,
+  isCaporalContractuelNew = false,
 }: {
   onGoToRecolte: () => void;
   isContractuel?: boolean;
+  isCaporalContractuelNew?: boolean;
 }) {
   return (
     <div className="bg-white rounded-3xl p-6 text-center border-2 border-amber-300 shadow-md space-y-3 animate-in fade-in">
@@ -661,7 +796,12 @@ function AccessDeniedScreen({
       </div>
       <h3 className="font-black text-slate-900 text-sm">Accès Réservé à l'Administrateur</h3>
       <p className="text-xs text-slate-600 leading-relaxed">
-        {isContractuel ? (
+        {isCaporalContractuelNew ? (
+          <>
+            Votre compte <strong>Caporal Contractuel</strong> a un accès strictement dédié au pointage simultané,
+            aux ouvriers partagés et à l'importation Excel. Les autres modules sont administrés par le patron.
+          </>
+        ) : isContractuel ? (
           <>
             Votre compte <strong>Caporal Contractuelles</strong> a un accès strictement dédié au module Contractuelles.
             Les autres modules sont administrés par le patron.
@@ -678,7 +818,11 @@ function AccessDeniedScreen({
         onClick={onGoToRecolte}
         className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-2.5 rounded-xl text-xs transition shadow-xs"
       >
-        {isContractuel ? 'Aller au module Contractuelles' : 'Aller au module Récolte'}
+        {isCaporalContractuelNew
+          ? 'Aller à mon espace Caporal Contractuel'
+          : isContractuel
+            ? 'Aller au module Contractuelles'
+            : 'Aller au module Récolte'}
       </button>
     </div>
   );

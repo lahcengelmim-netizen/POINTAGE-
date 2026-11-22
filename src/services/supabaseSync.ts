@@ -4,6 +4,7 @@ import {
   getDefaultDomaineId,
   reconcileAffectationsFromRemote,
   reconcileCompaniesFromRemote,
+  reconcileDomainesFromRemote,
   reconcileGazoilConfigFromRemote,
   reconcileGazoilMouvementsFromRemote,
   reconcileOuvriersFromRemote,
@@ -12,6 +13,7 @@ import {
   reconcileSerresFromRemote,
   reconcileTacheSerresFromRemote,
   reconcileTachesFromRemote,
+  reconcileOuvrierDomaineAffectationsFromRemote,
   mergeHeuresSupplementairesServerData,
   mergeTachesSupplementairesServerData,
 } from './storage';
@@ -58,6 +60,7 @@ const TABLE_MAP: Record<string, string> = {
   [STORAGE_KEYS.TACHES_SUPP]: 'taches_supplementaires',
   [STORAGE_KEYS.GAZOIL_CONFIG]: 'gazoil_config',
   [STORAGE_KEYS.GAZOIL_MOUVEMENTS]: 'gazoil_mouvements',
+  [STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS]: 'ouvrier_domaine_affectations',
 };
 
 function isOnline(ignoreNavigatorOnline?: boolean): boolean {
@@ -150,13 +153,72 @@ export function normalizePayloadForSupabase(tableName: string, rawData: any): an
     };
   }
 
+  if (tableName === 'ouvrier_domaine_affectations') {
+    const serreIds = Array.isArray(data.serre_ids)
+      ? data.serre_ids
+      : Array.isArray(data.serres_ids)
+        ? data.serres_ids
+        : [];
+    const serreNoms = Array.isArray(data.serre_noms)
+      ? data.serre_noms
+      : Array.isArray(data.serres_noms)
+        ? data.serres_noms
+        : [];
+    const prixConvenu =
+      data.prix_convenu !== undefined ? data.prix_convenu : data.prix ?? null;
+    return {
+      id: data.id,
+      company_id: data.company_id,
+      ouvrier_id: data.ouvrier_id,
+      numero_ouvrier: Number(data.numero_ouvrier || 0),
+      domaine_id: data.domaine_id,
+      serre_ids: serreIds,
+      serre_noms: serreNoms,
+      tache_id: data.tache_id ?? null,
+      prix_convenu: prixConvenu,
+      actif: data.actif !== false,
+      source: data.source || 'manual',
+      created_by_id: data.created_by_id ?? null,
+      created_by_nom: data.created_by_nom ?? null,
+      created_at: data.created_at || new Date().toISOString(),
+      updated_at: data.updated_at || new Date().toISOString(),
+    };
+  }
+
   return data;
 }
 
 function normalizeRemoteRowForLocal(tableName: string, row: any): any {
   if (!row || typeof row !== 'object') return row;
+  if (tableName === 'ouvrier_domaine_affectations') {
+    const serreIds = Array.isArray(row.serre_ids)
+      ? row.serre_ids
+      : Array.isArray(row.serres_ids)
+        ? row.serres_ids
+        : [];
+    const serreNoms = Array.isArray(row.serre_noms)
+      ? row.serre_noms
+      : Array.isArray(row.serres_noms)
+        ? row.serres_noms
+        : [];
+    const prixVal = row.prix_convenu !== undefined ? row.prix_convenu : row.prix ?? null;
+    return {
+      ...row,
+      serre_ids: serreIds,
+      serre_noms: serreNoms,
+      serres_ids: serreIds,
+      serres_noms: serreNoms,
+      serre_id: row.serre_id ?? (serreIds.length > 0 ? serreIds.join(',') : null),
+      serre_nom: row.serre_nom ?? (serreNoms.length > 0 ? serreNoms.join('+') : null),
+      prix_convenu: prixVal,
+      prix: prixVal,
+      createdAt: row.createdAt || row.created_at,
+    };
+  }
   if (
-    (tableName === 'companies' || tableName === 'ouvriers' || tableName === 'taches') &&
+    (tableName === 'companies' ||
+      tableName === 'ouvriers' ||
+      tableName === 'taches') &&
     row.created_at &&
     !row.createdAt
   ) {
@@ -231,7 +293,13 @@ async function syncTacheSerreConfigOp(client: any, op: OutboxOp): Promise<void> 
 export async function fetchAllFromSupabase(
   client: any,
   tableName: string,
-  filters?: { companyId?: string; idEquals?: string; orderCol?: string; ascending?: boolean }
+  filters?: {
+    companyId?: string;
+    idEquals?: string;
+    orFilter?: string;
+    orderCol?: string;
+    ascending?: boolean;
+  }
 ): Promise<{ data: any[] | null; error: any | null }> {
   const pageSize = 1000;
   let from = 0;
@@ -239,7 +307,9 @@ export async function fetchAllFromSupabase(
 
   while (true) {
     let query = client.from(tableName).select('*');
-    if (filters?.companyId) {
+    if (filters?.orFilter && typeof query.or === 'function') {
+      query = query.or(filters.orFilter);
+    } else if (filters?.companyId) {
       query = query.eq('company_id', filters.companyId);
     }
     if (filters?.idEquals) {
@@ -267,6 +337,45 @@ export async function fetchAllFromSupabase(
   return { data: allRows, error: null };
 }
 
+async function fetchCompanyDomainesFromSupabase(
+  client: any,
+  companyId: string
+): Promise<{ data: any[] | null; error: any | null }> {
+  let supportsOr = false;
+  try {
+    supportsOr = typeof client?.from?.('domaines')?.select?.('*')?.or === 'function';
+  } catch {
+    supportsOr = false;
+  }
+
+  const res =
+    companyId === 'cie_lahcen_pointeur' && supportsOr
+      ? await fetchAllFromSupabase(client, 'domaines', {
+          orFilter: `company_id.eq.${companyId},company_id.is.null`,
+          orderCol: 'ordre',
+          ascending: true,
+        })
+      : await fetchAllFromSupabase(client, 'domaines', {
+          companyId,
+          orderCol: 'ordre',
+          ascending: true,
+        });
+
+  if (res.error || !Array.isArray(res.data)) {
+    return res;
+  }
+
+  const filtered = res.data
+    .filter((d) => {
+      if (!d || !d.id) return false;
+      if (d.company_id) return d.company_id === companyId;
+      return companyId === 'cie_lahcen_pointeur';
+    })
+    .map((d) => ({ ...d, company_id: d.company_id || companyId }));
+
+  return { data: filtered, error: null };
+}
+
 export async function pullReferentielsSerresFromSupabase(
   companyId: string,
   options?: SupabaseSyncOptions
@@ -278,15 +387,17 @@ export async function pullReferentielsSerresFromSupabase(
     if (!okSession) return;
 
     const [domRes, serresRes] = await Promise.all([
-      fetchAllFromSupabase(client, 'domaines', { companyId, orderCol: 'ordre', ascending: true }),
+      fetchCompanyDomainesFromSupabase(client, companyId),
       fetchAllFromSupabase(client, 'serres', { companyId, orderCol: 'ordre', ascending: true }),
     ]);
 
     const remoteDomaines = !domRes.error && Array.isArray(domRes.data) ? domRes.data : undefined;
     const remoteSerres = !serresRes.error && Array.isArray(serresRes.data) ? serresRes.data : [];
 
-    if (remoteSerres.length > 0 || (remoteDomaines && remoteDomaines.length > 0)) {
-      reconcileSerresFromRemote(remoteSerres as any, remoteDomaines as any);
+    if (remoteDomaines && remoteDomaines.length > 0 && remoteSerres.length === 0) {
+      reconcileDomainesFromRemote(companyId, remoteDomaines as any);
+    } else if (remoteSerres.length > 0 || (remoteDomaines && remoteDomaines.length > 0)) {
+      reconcileSerresFromRemote(remoteSerres as any, remoteDomaines as any, companyId);
     }
   } catch (err) {
     console.warn('Synchronisation lecture référentiels domaines/serres différée:', err);
@@ -463,7 +574,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('domaines') || isAllowed('serres')) {
     const [domRes, serresRes] = await Promise.all([
       isAllowed('domaines')
-        ? fetchAllFromSupabase(client, 'domaines', { companyId, orderCol: 'ordre', ascending: true })
+        ? fetchCompanyDomainesFromSupabase(client, companyId)
         : Promise.resolve({ data: null, error: null }),
       isAllowed('serres')
         ? fetchAllFromSupabase(client, 'serres', { companyId, orderCol: 'ordre', ascending: true })
@@ -478,9 +589,12 @@ export async function pullAllCoreModulesFromSupabase(
     }
     const remoteDoms = !domRes.error && Array.isArray(domRes.data) ? domRes.data : undefined;
     const remoteSerres = !serresRes.error && Array.isArray(serresRes.data) ? serresRes.data : [];
-    if (remoteSerres.length > 0 || (remoteDoms && remoteDoms.length > 0)) {
-      reconcileSerresFromRemote(remoteSerres, remoteDoms);
-      if (remoteDoms) report.pulledCounts.domaines = remoteDoms.length;
+    if (remoteDoms && remoteDoms.length > 0 && remoteSerres.length === 0) {
+      reconcileDomainesFromRemote(companyId, remoteDoms as any);
+      report.pulledCounts.domaines = remoteDoms.length;
+    } else if (remoteSerres.length > 0 || (remoteDoms && remoteDoms.length > 0)) {
+      reconcileSerresFromRemote(remoteSerres as any, remoteDoms as any, companyId);
+      if (remoteDoms && remoteDoms.length > 0) report.pulledCounts.domaines = remoteDoms.length;
       if (remoteSerres.length > 0) report.pulledCounts.serres = remoteSerres.length;
     }
   }
@@ -593,6 +707,23 @@ export async function pullAllCoreModulesFromSupabase(
     } else if (res.data && res.data.length > 0) {
       reconcileGazoilMouvementsFromRemote(companyId, res.data);
       report.pulledCounts.gazoil_mouvements = res.data.length;
+    }
+  }
+
+  // 11. Affectations multi-domaines des ouvriers (Caporal Contractuel)
+  if (isAllowed('ouvrier_domaine_affectations')) {
+    const res = await fetchAllFromSupabase(client, 'ouvrier_domaine_affectations', { companyId });
+    if (res.error) {
+      report.errors.push({
+        table: 'ouvrier_domaine_affectations',
+        error: res.error.message || String(res.error),
+      });
+    } else if (res.data && res.data.length > 0) {
+      const normalized = res.data.map((r) =>
+        normalizeRemoteRowForLocal('ouvrier_domaine_affectations', r)
+      );
+      reconcileOuvrierDomaineAffectationsFromRemote(companyId, normalized);
+      report.pulledCounts.ouvrier_domaine_affectations = normalized.length;
     }
   }
 

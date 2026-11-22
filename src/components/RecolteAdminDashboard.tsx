@@ -29,10 +29,12 @@ import {
   Search,
   ArrowUpDown,
   Table,
+  Camera,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { RecolteEntry, Serre, Ouvrier, UserAccount, Domaine } from '../types';
+import { RecolteEntry, RecolteOperationType, Serre, Ouvrier, UserAccount, Domaine } from '../types';
 import { DEFAULT_DOMAINES, getSerresForDomaine } from '../services/storage';
+import { RecoltePhotoImportModal } from './RecoltePhotoImportModal';
 
 interface RecolteAdminDashboardProps {
   recoltes: RecolteEntry[];
@@ -40,8 +42,37 @@ interface RecolteAdminDashboardProps {
   domaines?: Domaine[];
   ouvriers: Ouvrier[];
   users: UserAccount[];
+  currentUser?: UserAccount;
   selectedDate: string;
   onSelectDate: (date: string) => void;
+  onAddRecolte?: (
+    entries: Array<{
+      id?: string;
+      date: string;
+      serre_id: string;
+      serre_nom: string;
+      ouvrier_id: string;
+      numero_ouvrier: number;
+      nom_ouvrier: string;
+      caisses: number;
+      notes?: string;
+      type_operation?: RecolteOperationType;
+      domaine_id?: string | null;
+      import_source?: 'manual' | 'photo_ocr';
+      import_batch_id?: string;
+      photo_content_signature?: string;
+      photo_raw_hash?: string;
+    }>,
+    author: { id: string; nom: string }
+  ) => { success: boolean; error?: string; code?: string; count: number; added: RecolteEntry[] };
+  onSync?: () => Promise<{
+    success: boolean;
+    syncedCount: number;
+    receivedCount: number;
+    error?: string;
+    statusCode?: number;
+    code?: string;
+  }>;
   onSaveSerre: (data: {
     id?: string;
     code: string;
@@ -65,8 +96,11 @@ export const RecolteAdminDashboard: React.FC<RecolteAdminDashboardProps> = ({
   domaines = DEFAULT_DOMAINES,
   ouvriers,
   users,
+  currentUser,
   selectedDate,
   onSelectDate,
+  onAddRecolte,
+  onSync,
   onSaveSerre,
   onDeleteSerre,
   onToggleSerreActif,
@@ -99,8 +133,9 @@ export const RecolteAdminDashboard: React.FC<RecolteAdminDashboardProps> = ({
   const [serreError, setSerreError] = useState<string | null>(null);
   const [serreSuccess, setSerreSuccess] = useState<string | null>(null);
 
-  // Message toast
+  // Message toast & modale import photo
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [showPhotoImportModal, setShowPhotoImportModal] = useState(false);
 
   // Filtrage des enregistrements selon la sélection de période et de filtres
   const filteredRecoltes = useMemo(() => {
@@ -561,6 +596,17 @@ export const RecolteAdminDashboard: React.FC<RecolteAdminDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {!isReadOnly && currentUser?.role === 'admin' && Boolean(onAddRecolte) && (
+        <button
+          type="button"
+          onClick={() => setShowPhotoImportModal(true)}
+          className="w-full bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-800 hover:to-teal-800 active:scale-99 text-white font-black text-xs py-2.5 px-4 rounded-2xl shadow-xs flex items-center justify-center gap-2 transition"
+        >
+          <Camera className="w-4 h-4 shrink-0" />
+          <span>IMPORTER CARNET PAR PHOTO</span>
+        </button>
+      )}
 
       {toastMessage && (
         <div className="p-2.5 bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-2xl text-xs font-black flex items-center gap-2 animate-in fade-in">
@@ -1251,6 +1297,29 @@ export const RecolteAdminDashboard: React.FC<RecolteAdminDashboardProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {!isReadOnly && currentUser?.role === 'admin' && onAddRecolte && (
+        <RecoltePhotoImportModal
+          isOpen={showPhotoImportModal}
+          onClose={() => setShowPhotoImportModal(false)}
+          currentUser={currentUser}
+          activeOuvriers={ouvriers.filter((o) => o.actif !== false)}
+          serres={serres}
+          domaines={domaines}
+          recoltes={recoltes}
+          selectedDate={selectedDate}
+          onConfirmSave={onAddRecolte}
+          onSync={onSync}
+          onImportSuccess={({ count, totalCaisses, synced }) => {
+            setToastMessage(
+              synced
+                ? `✓ Carnet photo importé et synchronisé (${totalCaisses} caisses, ${count} saisie(s)).`
+                : `✓ Carnet photo enregistré en local (${totalCaisses} caisses, ${count} saisie(s)) — sync dès connexion.`
+            );
+            setTimeout(() => setToastMessage(null), 5000);
+          }}
+        />
       )}
     </div>
   );

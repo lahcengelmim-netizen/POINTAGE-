@@ -473,12 +473,17 @@ export function mergeCollectionWithConflictLog<T>(options: MergeCollectionOption
   const tombstones = getDeleteTombstones(table);
   const merged = new Map<string, T>();
 
-  const hasRealRemote = remoteItems.some(r => !(isProvisionalLocal && isProvisionalLocal(r)));
+  const hasRemoteSnapshot = remoteItems.length > 0;
 
   for (const local of localItems) {
     const id = getId(local);
     if (!id) continue;
-    if (isProvisionalLocal && isProvisionalLocal(local) && hasRealRemote) {
+    if (
+      isProvisionalLocal &&
+      isProvisionalLocal(local) &&
+      hasRemoteSnapshot &&
+      !pendingUpsertIds.has(id)
+    ) {
       continue;
     }
     if (pendingDeleteIds.has(id) || tombstones.has(`${table}::${id}`)) {

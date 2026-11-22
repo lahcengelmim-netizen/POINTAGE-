@@ -145,13 +145,14 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
   // --------------------------------------------------------------------------
   const activeSerres = useMemo<Serre[]>(() => {
     const list = serres.filter((s) => s.actif !== false);
-    const fallbackCompanyId = currentUser?.company_id || '';
-    return list.length > 0
-      ? list
-      : [
-          { id: 'serre_1', company_id: fallbackCompanyId, code: 'S01', nom: 'Serre 1', actif: true, ordre: 1, domaine_id: 'dom_d2' },
-          { id: 'serre_2', company_id: fallbackCompanyId, code: 'S02', nom: 'Serre 2', actif: true, ordre: 2, domaine_id: 'dom_d2' },
-        ];
+    if (list.length > 0) return list;
+    if (currentUser?.company_id === 'cie_lahcen_pointeur') {
+      return [
+        { id: 'serre_1', company_id: 'cie_lahcen_pointeur', code: 'S01', nom: 'Serre 1', actif: true, ordre: 1, domaine_id: 'dom_d2' },
+        { id: 'serre_2', company_id: 'cie_lahcen_pointeur', code: 'S02', nom: 'Serre 2', actif: true, ordre: 2, domaine_id: 'dom_d2' },
+      ];
+    }
+    return list;
   }, [serres, currentUser?.company_id]);
 
   const [selectedDomaineStep2, setSelectedDomaineStep2] = useState<string>('ALL');

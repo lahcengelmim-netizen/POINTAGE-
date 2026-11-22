@@ -28,6 +28,7 @@ export type ActiveScreen =
   | 'absences'
   | 'recolte'
   | 'contractuelles'
+  | 'caporal_contractuel'
   | 'stock'
   | 'supplementaires'
   | 'export_paiement'
@@ -56,6 +57,37 @@ export const Navigation: React.FC<NavigationProps> = ({
   currentUserModule,
   onOpenAccountModal,
 }) => {
+  // Navigation pour le nouveau rôle Caporal Contractuel : Pointage Contractuel et Mon Compte uniquement
+  if (currentUserRole === 'caporal_contractuel' || currentUserModule === 'caporal_contractuel') {
+    return (
+      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xl px-2 py-1.5 pb-safe">
+        <div className="max-w-md mx-auto grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => onSelectScreen('caporal_contractuel')}
+            className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-xl transition active:scale-95 ${
+              activeScreen === 'caporal_contractuel'
+                ? 'text-emerald-950 bg-emerald-100 font-black shadow-xs border border-emerald-300'
+                : 'text-slate-600 hover:text-slate-900 bg-slate-50 font-bold'
+            }`}
+          >
+            <CheckCircle2 className="w-5 h-5 text-emerald-700 mb-0.5" />
+            <span className="text-[11px] leading-tight text-center font-bold">Pointage</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenAccountModal}
+            className="flex flex-col items-center justify-center py-2.5 px-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold transition active:scale-95"
+          >
+            <User className="w-5 h-5 text-slate-600 mb-0.5" />
+            <span className="text-[11px] leading-tight text-center">Mon Compte</span>
+          </button>
+        </div>
+      </nav>
+    );
+  }
+
   // Navigation pour le rôle Caporal Contractuelles : Contractuelles et Mon Compte
   if (currentUserRole === 'caporal_contractuelles' || currentUserModule === 'contractuelles') {
     return (

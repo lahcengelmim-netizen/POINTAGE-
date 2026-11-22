@@ -2014,20 +2014,29 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     .forEach((c) => taskConfigMap.set(c.tache_id, c));
 
   // Uniquement les ouvriers présents dans Pointage Matin (absents strictement exclus ; BROUILLON conservé)
+  // Supporte plusieurs pointages le même jour pour un même ouvrier s'il a travaillé sur différents DT (ex: D002 + D003)
   const presentPointagesByWorker = new Map<string, Pointage>();
-  pointages
-    .filter((p) => p && p.date === dateIso && p.present !== false)
-    .forEach((p) => {
-      const key = p.ouvrier_id
-        ? `id:${p.ouvrier_id}`
-        : p.numero_ouvrier
-        ? `num:${p.numero_ouvrier}`
-        : `ptg:${p.id}`;
-      const prev = presentPointagesByWorker.get(key);
-      if (!prev || Number(p.timestamp || 0) >= Number(prev.timestamp || 0)) {
-        presentPointagesByWorker.set(key, p);
+  const workerPresentDomainesCount = new Map<string, number>();
+  const rawPresentPtgs = pointages.filter((p) => p && p.date === dateIso && p.present !== false);
+  rawPresentPtgs.forEach((p) => {
+    const workerBaseKey = p.ouvrier_id
+      ? `id:${p.ouvrier_id}`
+      : p.numero_ouvrier
+      ? `num:${p.numero_ouvrier}`
+      : `ptg:${p.id}`;
+    const domKey = p.domaine_id || defaultDomaineId || 'dom_d2';
+    const key = `${workerBaseKey}__dom:${domKey}`;
+    const prev = presentPointagesByWorker.get(key);
+    if (!prev || Number(p.timestamp || 0) >= Number(prev.timestamp || 0)) {
+      if (!prev) {
+        workerPresentDomainesCount.set(
+          workerBaseKey,
+          (workerPresentDomainesCount.get(workerBaseKey) || 0) + 1
+        );
       }
-    });
+      presentPointagesByWorker.set(key, p);
+    }
+  });
 
   const dayAffectations = affectations.filter((a) => a && a.date === dateIso);
   const dayRecoltesAll = recoltes.filter((r) => r && r.date === dateIso);
@@ -2062,6 +2071,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     transportCaisses: number;
     transportEntriesCount: number;
     explicitCaisses?: number;
+    explicitPrix?: number;
     explicitHeureDeb?: string;
     explicitHeureFin?: string;
     explicitDureeRep?: number | '';
@@ -2119,12 +2129,23 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
 
     const ptgRawStatut = String(anyPtgMeta.statut ?? anyPtgMeta.status ?? '').trim();
 
-    const workerAffs = dayAffectations.filter(
-      (a) =>
+    const workerBaseKey = ptg.ouvrier_id
+      ? `id:${ptg.ouvrier_id}`
+      : ptg.numero_ouvrier
+      ? `num:${ptg.numero_ouvrier}`
+      : `ptg:${ptg.id}`;
+    const hasMultiDomaineForWorker = (workerPresentDomainesCount.get(workerBaseKey) || 0) > 1;
+    const ptgDomId = ptg.domaine_id || defaultDomaineId || 'dom_d2';
+
+    const workerAffs = dayAffectations.filter((a) => {
+      const matchesW =
         (numeroOuvrier > 0 && Number(a.numero_ouvrier) === numeroOuvrier) ||
         (ptg.ouvrier_id && a.ouvrier_id === ptg.ouvrier_id) ||
-        (resolvedOuvrier?.id && a.ouvrier_id === resolvedOuvrier.id)
-    );
+        (resolvedOuvrier?.id && a.ouvrier_id === resolvedOuvrier.id);
+      if (!matchesW) return false;
+      if (!hasMultiDomaineForWorker) return true;
+      return (a.domaine_id || defaultDomaineId || 'dom_d2') === ptgDomId;
+    });
 
     const matchesWorker = (r: RecolteEntry) =>
       (numeroOuvrier > 0 && Number(r.numero_ouvrier) === numeroOuvrier) ||
@@ -2142,6 +2163,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       equipeId: string;
       rawStatut: string;
       caisses?: number;
+      prix?: number;
       heureDeb?: string;
       heureFin?: string;
       dureeRep?: number | '';
@@ -2180,6 +2202,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
         const anyAff = aff as any;
         const affRawStatut = String(anyAff.statut ?? anyAff.status ?? '').trim();
         const rawQty = anyAff.caisses ?? anyAff.quantite ?? anyAff.quantite_caisses;
+        const rawPrix = anyAff.prix ?? anyAff.tarif_excep ?? anyPtgMeta.prix ?? anyPtgMeta.tarif_excep;
         items.push({
           tacheObj: tObj,
           domaineId: domId,
@@ -2190,6 +2213,10 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
           caisses:
             rawQty !== undefined && rawQty !== '' && Number(rawQty) > 0
               ? Number(rawQty)
+              : undefined,
+          prix:
+            rawPrix !== undefined && rawPrix !== '' && Number(rawPrix) > 0
+              ? Number(rawPrix)
               : undefined,
           heureDeb: anyAff.heure_debut || anyAff.heureDeb,
           heureFin: anyAff.heure_fin || anyAff.heureFin,
@@ -2231,6 +2258,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       }
       const anyPtg = ptg as any;
       const rawQty = anyPtg.caisses ?? anyPtg.quantite ?? anyPtg.quantite_caisses;
+      const rawPrix = anyPtg.prix ?? anyPtg.tarif_excep;
       items.push({
         tacheObj: tObj,
         domaineId: domId,
@@ -2241,6 +2269,10 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
         caisses:
           rawQty !== undefined && rawQty !== '' && Number(rawQty) > 0
             ? Number(rawQty)
+            : undefined,
+        prix:
+          rawPrix !== undefined && rawPrix !== '' && Number(rawPrix) > 0
+            ? Number(rawPrix)
             : undefined,
         heureDeb: anyPtg.heure_debut || anyPtg.heureDeb,
         heureFin: anyPtg.heure_fin || anyPtg.heureFin,
@@ -2292,6 +2324,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
           transportCaisses: 0,
           transportEntriesCount: 0,
           explicitCaisses: undefined,
+          explicitPrix: item.prix,
           explicitHeureDeb: item.heureDeb,
           explicitHeureFin: item.heureFin,
           explicitDureeRep: item.dureeRep,
@@ -2313,6 +2346,9 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       if (!grp.rawStatut && item.rawStatut) grp.rawStatut = item.rawStatut;
       if (item.caisses !== undefined && item.caisses > 0) {
         grp.explicitCaisses = (grp.explicitCaisses || 0) + item.caisses;
+      }
+      if (item.prix !== undefined && item.prix > 0 && grp.explicitPrix === undefined) {
+        grp.explicitPrix = item.prix;
       }
       if (!grp.explicitHeureDeb && item.heureDeb) grp.explicitHeureDeb = item.heureDeb;
       if (!grp.explicitHeureFin && item.heureFin) grp.explicitHeureFin = item.heureFin;
@@ -2341,8 +2377,12 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     const recolteGroups = workerGroups.filter(isRecolteGroup);
     const transportGroups = workerGroups.filter(isTransportGroup);
 
-    // Attacher les quantités de récolte réelles UNIQUEMENT aux tâches de récolte (ou au groupe transport s'il n'y a aucune tâche de récolte pour cet ouvrier)
-    if (workerHarvestRecoltes.length > 0) {
+    // Attacher les quantités de récolte réelles UNIQUEMENT si ce domaine/worker n'a pas déjà été traité
+    // (évite le double comptage quand un ouvrier a plusieurs DT pointés le même jour)
+    const workerAlreadyAttachedRecoltes = workerGroups.some(
+      (g) => g.recolteEntriesCount > 0 || g.transportEntriesCount > 0
+    );
+    if (!workerAlreadyAttachedRecoltes && workerHarvestRecoltes.length > 0) {
       const seenRecolteIds = new Set<string>();
       if (recolteGroups.length > 0) {
         workerHarvestRecoltes.forEach((rec) => {
@@ -2394,8 +2434,9 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       }
     }
 
-    // Attacher les entrées CHARGEMENT / DECHARGEMENT aux tâches Chariot / Transfert Caisse
-    if (workerTransportRecoltes.length > 0 && transportGroups.length > 0) {
+    // Attacher les entrées CHARGEMENT / DECHARGEMENT aux tâches Chariot / Transfert Caisse (une seule fois par ouvrier)
+    const workerAlreadyAttachedTransport = workerGroups.some((g) => g.transportEntriesCount > 0);
+    if (!workerAlreadyAttachedTransport && workerTransportRecoltes.length > 0 && transportGroups.length > 0) {
       const seenTransIds = new Set<string>();
       workerTransportRecoltes.forEach((rec) => {
         if (rec.id && seenTransIds.has(rec.id)) return;
@@ -2603,8 +2644,12 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
           break;
         }
         case 'NORMAL_JOUR': {
-          // 8h standard = forfait plein (95 DH), heures incomplètes = prorata (tarifJour / 8) * dureeTravaillee
-          if (Math.abs(dureeTravaillee - 8) < 0.0001) {
+          if (g.explicitPrix !== undefined && g.explicitPrix > 0) {
+            remuneration = roundPaiementAmount(g.explicitPrix);
+            tarifExcep = remuneration;
+            tarifAppliqueLabel = `${remuneration} DH (Contractuel)`;
+          } else if (Math.abs(dureeTravaillee - 8) < 0.0001) {
+            // 8h standard = forfait plein (95 DH), heures incomplètes = prorata (tarifJour / 8) * dureeTravaillee
             remuneration = roundPaiementAmount(resolvedRule.tarifValue);
             tarifExcep = resolvedRule.tarifValue;
             tarifAppliqueLabel = `${resolvedRule.tarifValue} DH / jour`;

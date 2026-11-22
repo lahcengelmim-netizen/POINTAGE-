@@ -19,6 +19,7 @@ import {
   RecolteFilter,
   AffectationTache,
   TacheSerreConfig,
+  OuvrierDomaineAffectation,
 } from '../types';
 import * as storage from '../services/storage';
 import {
@@ -54,6 +55,24 @@ export function useAgriPointage() {
   const [activeCompanyId, setActiveCompanyIdState] = useState<string>(storage.getActiveCompanyId);
   const [updateTick, setUpdateTick] = useState(0);
 
+  // Multi-comptes & Utilisateur connecté (évalué en priorité pour verrouiller le cloisonnement company_id)
+  const currentUser = useMemo(() => {
+    void updateTick;
+    return storage.getCurrentUser();
+  }, [updateTick]);
+
+  const effectiveCompanyId = useMemo(() => {
+    if (
+      currentUser &&
+      currentUser.id !== 'usr_guest' &&
+      currentUser.role !== 'admin' &&
+      currentUser.company_id
+    ) {
+      return currentUser.company_id.trim();
+    }
+    return activeCompanyId;
+  }, [activeCompanyId, currentUser]);
+
   // S'abonner aux changements de stockage (persistance localStorage + inter-composants)
   useEffect(() => {
     storage.initStorage();
@@ -69,29 +88,15 @@ export function useAgriPointage() {
     const syncAll = () => {
       const user = storage.getCurrentUser();
       if (!user || user.id === 'usr_guest' || !user.company_id) return;
+      const targetCompanyId =
+        user.role === 'admin' ? effectiveCompanyId : user.company_id.trim();
       const scope = getPermittedSyncScope(user);
-      const allowedPushTables = new Set<string>();
-      if (scope.canSyncPointage) {
-        allowedPushTables.add('pointages');
-        allowedPushTables.add('affectations');
-        allowedPushTables.add('tache_serres');
-      }
-      if (scope.canSyncReferentiels) {
-        allowedPushTables.add('companies');
-        allowedPushTables.add('domaines');
-        allowedPushTables.add('serres');
-        allowedPushTables.add('ouvriers');
-        allowedPushTables.add('taches');
-      }
-      if (scope.canSyncGazoil) {
-        allowedPushTables.add('gazoil_config');
-        allowedPushTables.add('gazoil_mouvements');
-      }
+      const allowedPushTables = new Set<string>(scope.allowedCorePushTables);
       if (allowedPushTables.size > 0) {
         syncQueueToSupabase({ allowedTables: allowedPushTables }).catch(() => {});
       }
       if (scope.allowedCoreTables.size > 0) {
-        pullAllCoreModulesFromSupabase(activeCompanyId, {
+        pullAllCoreModulesFromSupabase(targetCompanyId, {
           allowedTables: scope.allowedCoreTables,
         }).catch(() => {});
       }
@@ -99,7 +104,7 @@ export function useAgriPointage() {
     syncAll();
     window.addEventListener('online', syncAll);
     return () => window.removeEventListener('online', syncAll);
-  }, [activeCompanyId]);
+  }, [effectiveCompanyId, currentUser?.id, currentUser?.role, currentUser?.company_id]);
 
   // Liste des sociétés
   const companies = useMemo(() => {
@@ -108,21 +113,26 @@ export function useAgriPointage() {
     return storage.getCompanies();
   }, [updateTick]);
 
-  // Société courante
+  // Société courante (sans basculer sur companies[0] d'une autre entreprise)
   const currentCompany = useMemo(() => {
-    return companies.find((c) => c.id === activeCompanyId) || companies[0] || {
-      id: 'cie_default',
-      nom: 'Domaine Agricole',
-      code: 'AGRI',
+    const found = companies.find((c) => c.id === effectiveCompanyId);
+    if (found) return found;
+    return {
+      id: effectiveCompanyId || 'cie_lahcen_pointeur',
+      nom:
+        effectiveCompanyId === 'cie_lahcen_pointeur'
+          ? 'Lahcen Pointeur'
+          : effectiveCompanyId || 'Domaine Agricole',
+      code: (effectiveCompanyId || 'AGRI').slice(0, 6).toUpperCase(),
       createdAt: new Date().toISOString(),
     };
-  }, [companies, activeCompanyId]);
+  }, [companies, effectiveCompanyId]);
 
   // Ouvriers de la société active
   const allOuvriers = useMemo(() => {
     void updateTick;
-    return storage.getOuvriers(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getOuvriers(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   const activeOuvriers = useMemo(() => {
     return allOuvriers.filter((o) => o.actif);
@@ -131,54 +141,63 @@ export function useAgriPointage() {
   // Tâches
   const taches = useMemo(() => {
     void updateTick;
-    return storage.getTaches(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getTaches(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
-  // Domaines configurés (D1 à D5, avec D2 par défaut)
+  // Domaines configurés (cloisonnés par entreprise)
   const domaines = useMemo(() => {
     void updateTick;
-    return storage.getDomaines();
-  }, [updateTick]);
+    return storage.getDomaines(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   const defaultDomaineId = useMemo(() => {
     void updateTick;
-    return storage.getDefaultDomaineId();
-  }, [updateTick]);
+    return storage.getDefaultDomaineId(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   // Pointages pour la société et la date sélectionnée
   const pointages = useMemo(() => {
     void updateTick;
-    return storage.getPointages(activeCompanyId, selectedDate);
-  }, [activeCompanyId, selectedDate, updateTick]);
+    return storage.getPointages(effectiveCompanyId, selectedDate);
+  }, [effectiveCompanyId, selectedDate, updateTick]);
 
   // Heures supplémentaires pour la société et la date sélectionnée
   const heuresSupplementaires = useMemo(() => {
     void updateTick;
-    return storage.getHeuresSupplementaires(activeCompanyId, selectedDate);
-  }, [activeCompanyId, selectedDate, updateTick]);
+    return storage.getHeuresSupplementaires(effectiveCompanyId, selectedDate);
+  }, [effectiveCompanyId, selectedDate, updateTick]);
 
   // Toutes les heures et tâches supplémentaires de la société (historique multi-dates)
   const allHeuresSupplementaires = useMemo(() => {
     void updateTick;
-    return storage.getAllHeuresSupplementaires(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getAllHeuresSupplementaires(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
-  // Synchronisation des heures supplémentaires depuis le serveur au chargement et changement de date
+  // Synchronisation des heures supplémentaires depuis le serveur (strictement réservé à l'Admin)
   useEffect(() => {
+    if (!currentUser || currentUser.id === 'usr_guest' || currentUser.role !== 'admin') {
+      return;
+    }
     syncAndFetchHeuresSupplementairesServer({ date: selectedDate }).catch(() => {});
-  }, [selectedDate, activeCompanyId]);
+  }, [selectedDate, effectiveCompanyId, currentUser?.id, currentUser?.role]);
 
   // Affectations de tâches pour la société et la date sélectionnée
   const affectations = useMemo(() => {
     void updateTick;
-    return storage.getAffectations(activeCompanyId, selectedDate);
-  }, [activeCompanyId, selectedDate, updateTick]);
+    return storage.getAffectations(effectiveCompanyId, selectedDate);
+  }, [effectiveCompanyId, selectedDate, updateTick]);
 
   // Configuration multi-serres des tâches pour la société et la date sélectionnée
   const tacheSerresConfigs = useMemo<TacheSerreConfig[]>(() => {
     void updateTick;
-    return storage.getTacheSerresConfigs(activeCompanyId, selectedDate);
-  }, [activeCompanyId, selectedDate, updateTick]);
+    return storage.getTacheSerresConfigs(effectiveCompanyId, selectedDate);
+  }, [effectiveCompanyId, selectedDate, updateTick]);
+
+  // Affectations multi-domaines permanentes/par défaut (Caporal Contractuel)
+  const ouvrierDomaineAffectations = useMemo<OuvrierDomaineAffectation[]>(() => {
+    void updateTick;
+    return storage.getOuvrierDomaineAffectations(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   // Ensemble des IDs d'ouvriers pointés pour la date sélectionnée (présents uniquement)
   const pointesOuvrierIds = useMemo(() => {
@@ -190,40 +209,50 @@ export function useAgriPointage() {
     const ouvriersMap = new Map(allOuvriers.map((o) => [o.id, o]));
     const tachesMap = new Map(taches.map((t) => [t.id, t]));
     const domainesMap = new Map(domaines.map((d) => [d.id, d]));
-    const allSerresList = storage.getSerres(activeCompanyId);
+    const allSerresList = storage.getSerres(effectiveCompanyId);
     const serresMap = new Map(allSerresList.map((s) => [s.id, s]));
 
-    return pointages
-      .filter((ptg) => ptg.present !== false)
-      .map((ptg) => {
-        const workerAffs = affectations.filter((a) => a.ouvrier_id === ptg.ouvrier_id);
-        const workerTaches = workerAffs
-          .map((a) => tachesMap.get(a.tache_id))
-          .filter(Boolean) as Tache[];
+    const presentPtgs = pointages.filter((ptg) => ptg.present !== false);
+    const ptgCountByWorker = new Map<string, number>();
+    presentPtgs.forEach((p) => {
+      ptgCountByWorker.set(p.ouvrier_id, (ptgCountByWorker.get(p.ouvrier_id) || 0) + 1);
+    });
 
-        if (workerTaches.length === 0 && ptg.tache_id) {
-          const legacyTache = tachesMap.get(ptg.tache_id);
-          if (legacyTache) workerTaches.push(legacyTache);
-        }
-
-        const affectationDetails = workerAffs.map((aff) => ({
-          affectation: aff,
-          tache: tachesMap.get(aff.tache_id),
-          domaine: domainesMap.get(aff.domaine_id || ptg.domaine_id || defaultDomaineId),
-          serre: aff.serre_id && !aff.serre_id.includes(',') ? serresMap.get(aff.serre_id) : undefined,
-        }));
-
-        return {
-          pointage: ptg,
-          ouvrier: ouvriersMap.get(ptg.ouvrier_id),
-          tache: workerTaches[0],
-          taches: workerTaches,
-          affectations: workerAffs as AffectationTache[],
-          affectationDetails,
-          domaine: domainesMap.get(ptg.domaine_id || defaultDomaineId),
-        };
+    return presentPtgs.map((ptg) => {
+      const ptgDomId = ptg.domaine_id || defaultDomaineId;
+      const hasMultiDomainePtgs = (ptgCountByWorker.get(ptg.ouvrier_id) || 0) > 1;
+      const workerAffs = affectations.filter((a) => {
+        if (a.ouvrier_id !== ptg.ouvrier_id) return false;
+        if (!hasMultiDomainePtgs) return true;
+        return (a.domaine_id || defaultDomaineId) === ptgDomId;
       });
-  }, [pointages, affectations, allOuvriers, taches, domaines, defaultDomaineId, activeCompanyId]);
+      const workerTaches = workerAffs
+        .map((a) => tachesMap.get(a.tache_id))
+        .filter(Boolean) as Tache[];
+
+      if (workerTaches.length === 0 && ptg.tache_id) {
+        const legacyTache = tachesMap.get(ptg.tache_id);
+        if (legacyTache) workerTaches.push(legacyTache);
+      }
+
+      const affectationDetails = workerAffs.map((aff) => ({
+        affectation: aff,
+        tache: tachesMap.get(aff.tache_id),
+        domaine: domainesMap.get(aff.domaine_id || ptg.domaine_id || defaultDomaineId),
+        serre: aff.serre_id && !aff.serre_id.includes(',') ? serresMap.get(aff.serre_id) : undefined,
+      }));
+
+      return {
+        pointage: ptg,
+        ouvrier: ouvriersMap.get(ptg.ouvrier_id),
+        tache: workerTaches[0],
+        taches: workerTaches,
+        affectations: workerAffs as AffectationTache[],
+        affectationDetails,
+        domaine: domainesMap.get(ptg.domaine_id || defaultDomaineId),
+      };
+    });
+  }, [pointages, affectations, allOuvriers, taches, domaines, defaultDomaineId, effectiveCompanyId]);
 
   // Détails des heures supplémentaires avec infos ouvrier et tâche
   const heuresSuppDetails = useMemo(() => {
@@ -334,7 +363,7 @@ export function useAgriPointage() {
       serreNom?: string | null
     ): { success: boolean; message?: string; pointage?: Pointage } => {
       const res = storage.addPointage(
-        activeCompanyId,
+        effectiveCompanyId,
         ouvrierId,
         selectedDate,
         tacheId,
@@ -348,7 +377,7 @@ export function useAgriPointage() {
       }
       return { success: false, message: res.error || 'Erreur lors de l\'enregistrement.' };
     },
-    [activeCompanyId, selectedDate, defaultDomaineId]
+    [effectiveCompanyId, selectedDate, defaultDomaineId]
   );
 
   // Affectation des ouvriers et serres multiples aux tâches
@@ -358,19 +387,19 @@ export function useAgriPointage() {
       ouvrierIds: string[],
       options?: { domaineId?: string; serreIds?: string[]; serreNoms?: string[] }
     ) => {
-      const res = storage.setTaskWorkers(activeCompanyId, selectedDate, tacheId, ouvrierIds, options);
+      const res = storage.setTaskWorkers(effectiveCompanyId, selectedDate, tacheId, ouvrierIds, options);
       if (res.success) {
         syncPointageQueueToSupabase().catch(() => {});
       }
       return res;
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   const saveTaskSerres = useCallback(
     (tacheId: string, domaineId: string, serreIds: string[], serreNoms: string[]) => {
       const res = storage.updateTacheAffectationsSerres(
-        activeCompanyId,
+        effectiveCompanyId,
         selectedDate,
         tacheId,
         domaineId,
@@ -382,15 +411,15 @@ export function useAgriPointage() {
       }
       return res;
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   const removeWorkerFromTask = useCallback(
     (ouvrierId: string, tacheId: string) => {
-      storage.removeWorkerFromTask(activeCompanyId, selectedDate, ouvrierId, tacheId);
+      storage.removeWorkerFromTask(effectiveCompanyId, selectedDate, ouvrierId, tacheId);
       syncPointageQueueToSupabase().catch(() => {});
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   const assignWorkerToTask = useCallback(
@@ -402,7 +431,7 @@ export function useAgriPointage() {
       serreNom?: string | null
     ) => {
       const res = storage.assignWorkerToTask(
-        activeCompanyId,
+        effectiveCompanyId,
         selectedDate,
         ouvrierId,
         tacheId,
@@ -415,7 +444,7 @@ export function useAgriPointage() {
       }
       return res;
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   const updateAffectation = useCallback(
@@ -469,22 +498,31 @@ export function useAgriPointage() {
   }, []);
 
   // Gestion des domaines
-  const saveDomaine = useCallback((dom: { id?: string; nom: string; ordre?: number }) => {
-    const res = storage.saveDomaine(dom);
-    if (res?.id) syncReferentielsQueueToSupabase().catch(() => {});
-    return res;
-  }, []);
+  const saveDomaine = useCallback(
+    (dom: { id?: string; nom: string; ordre?: number }) => {
+      const res = storage.saveDomaine(dom, effectiveCompanyId);
+      if (res?.id) syncReferentielsQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
 
-  const deleteDomaine = useCallback((id: string) => {
-    const res = storage.deleteDomaine(id);
-    if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
-    return res;
-  }, []);
+  const deleteDomaine = useCallback(
+    (id: string) => {
+      const res = storage.deleteDomaine(id, effectiveCompanyId);
+      if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
 
-  const updateDomainesOrder = useCallback((domList: Domaine[]) => {
-    storage.updateDomainesOrder(domList);
-    syncReferentielsQueueToSupabase().catch(() => {});
-  }, []);
+  const updateDomainesOrder = useCallback(
+    (domList: Domaine[]) => {
+      storage.updateDomainesOrder(domList, effectiveCompanyId);
+      syncReferentielsQueueToSupabase().catch(() => {});
+    },
+    [effectiveCompanyId]
+  );
 
   const setDefaultDomaineId = useCallback((id: string) => {
     storage.setDefaultDomaineId(id);
@@ -500,11 +538,11 @@ export function useAgriPointage() {
   const passerEnAbsent = useCallback(
     (ouvrierId: string, date?: string) => {
       const targetDate = date || selectedDate;
-      const res = storage.passerPointageEnAbsent(activeCompanyId, ouvrierId, targetDate);
+      const res = storage.passerPointageEnAbsent(effectiveCompanyId, ouvrierId, targetDate);
       if (res.success) syncPointageQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   // Passer un ouvrier en Présent (sans tâche, avec domaine du jour)
@@ -512,7 +550,7 @@ export function useAgriPointage() {
     (ouvrierId: string, date?: string, domaineId?: string) => {
       const targetDate = date || selectedDate;
       const res = storage.passerPointageEnPresent(
-        activeCompanyId,
+        effectiveCompanyId,
         ouvrierId,
         targetDate,
         domaineId || defaultDomaineId
@@ -520,7 +558,7 @@ export function useAgriPointage() {
       if (res.success) syncPointageQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId, selectedDate, defaultDomaineId]
+    [effectiveCompanyId, selectedDate, defaultDomaineId]
   );
 
   // Changer de domaine pour un pointage
@@ -536,9 +574,9 @@ export function useAgriPointage() {
   const getWorkerTasksCount = useCallback(
     (ouvrierId: string, date?: string) => {
       const targetDate = date || selectedDate;
-      return storage.getWorkerAffectationsCount(activeCompanyId, ouvrierId, targetDate);
+      return storage.getWorkerAffectationsCount(effectiveCompanyId, ouvrierId, targetDate);
     },
-    [activeCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate]
   );
 
   // Valider un ouvrier pour les heures supplémentaires
@@ -609,7 +647,7 @@ export function useAgriPointage() {
           return { success: false, message: sRes.error || 'Erreur lors de la mise à jour sur le serveur.' };
         }
 
-        const localRes = storage.saveHeureSupplementaire(activeCompanyId, ouvrierId, targetDate, data);
+        const localRes = storage.saveHeureSupplementaire(effectiveCompanyId, ouvrierId, targetDate, data);
         return {
           success: true,
           item: sRes.item || localRes.item,
@@ -643,7 +681,7 @@ export function useAgriPointage() {
         }
 
         const itemToSave = sRes.item || data;
-        const localRes = storage.saveHeureSupplementaire(activeCompanyId, ouvrierId, targetDate, {
+        const localRes = storage.saveHeureSupplementaire(effectiveCompanyId, ouvrierId, targetDate, {
           ...data,
           id: sRes.item?.id,
         });
@@ -656,7 +694,7 @@ export function useAgriPointage() {
         };
       }
     },
-    [activeCompanyId, selectedDate, activeOuvriers, allOuvriers]
+    [effectiveCompanyId, selectedDate, activeOuvriers, allOuvriers]
   );
 
   // Enregistrer une entrée en heures supplémentaires (rétro-compatibilité)
@@ -683,7 +721,7 @@ export function useAgriPointage() {
     return { success: true, message: 'Opération supprimée avec succès.' };
   }, []);
 
-  // Changer de société
+  // Changer de société (Admin uniquement)
   const switchCompany = useCallback((companyId: string) => {
     storage.setActiveCompanyId(companyId);
     setActiveCompanyIdState(companyId);
@@ -692,35 +730,35 @@ export function useAgriPointage() {
   // --- GAZOIL (SUIVI DU CARBURANT) ---
   const gazoilStatus = useMemo(() => {
     void updateTick;
-    return storage.calculerStockGazoil(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.calculerStockGazoil(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   const gazoilMouvements = useMemo(() => {
     void updateTick;
-    return storage.getGazoilMouvements(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getGazoilMouvements(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   // Vérifier et notifier si passage sous le seuil
   useEffect(() => {
-    storage.checkAndNotifyStockBas(activeCompanyId);
-  }, [activeCompanyId, gazoilStatus.stockActuel, gazoilStatus.isStockBas]);
+    storage.checkAndNotifyStockBas(effectiveCompanyId);
+  }, [effectiveCompanyId, gazoilStatus.stockActuel, gazoilStatus.isStockBas]);
 
   const setStockInitialGazoil = useCallback(
     (stockInitial: number) => {
-      const res = storage.setStockInitialGazoil(activeCompanyId, stockInitial);
+      const res = storage.setStockInitialGazoil(effectiveCompanyId, stockInitial);
       syncGazoilQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const setSeuilAlerteGazoil = useCallback(
     (seuil: number) => {
-      const res = storage.setSeuilAlerteGazoil(activeCompanyId, seuil);
+      const res = storage.setSeuilAlerteGazoil(effectiveCompanyId, seuil);
       syncGazoilQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const addGazoilMouvement = useCallback(
@@ -731,39 +769,33 @@ export function useAgriPointage() {
       engin_ou_tache?: string;
       remarque?: string;
     }) => {
-      const res = storage.addGazoilMouvement(activeCompanyId, mvt);
+      const res = storage.addGazoilMouvement(effectiveCompanyId, mvt);
       if (res.success) syncGazoilQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const deleteGazoilMouvement = useCallback(
     (id: string) => {
-      storage.deleteGazoilMouvement(activeCompanyId, id);
+      storage.deleteGazoilMouvement(effectiveCompanyId, id);
       syncGazoilQueueToSupabase().catch(() => {});
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const lancerCommandeGazoil = useCallback(
     (quantite: number, dateStr: string, tel?: string) => {
-      storage.lancerCommandeGazoil(activeCompanyId, quantite, dateStr, tel);
+      storage.lancerCommandeGazoil(effectiveCompanyId, quantite, dateStr, tel);
       syncGazoilQueueToSupabase().catch(() => {});
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const cloturerCommandeGazoil = useCallback(() => {
-    storage.cloturerCommandeGazoil(activeCompanyId);
+    storage.cloturerCommandeGazoil(effectiveCompanyId);
     syncGazoilQueueToSupabase().catch(() => {});
-  }, [activeCompanyId]);
-
-  // Multi-comptes & Utilisateur connecté
-  const currentUser = useMemo(() => {
-    void updateTick;
-    return storage.getCurrentUser();
-  }, [updateTick]);
+  }, [effectiveCompanyId]);
 
   const users = useMemo(() => {
     void updateTick;
@@ -781,16 +813,16 @@ export function useAgriPointage() {
   // Serres (Greenhouses)
   const serres = useMemo(() => {
     void updateTick;
-    return storage.getSerres(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getSerres(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   const saveSerre = useCallback(
     (data: { id?: string; code: string; nom: string; actif?: boolean; domaine_id?: string | null }) => {
-      const res = storage.saveSerre(activeCompanyId, data);
+      const res = storage.saveSerre(effectiveCompanyId, data);
       if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
       return res;
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const deleteSerre = useCallback((id: string) => {
@@ -807,26 +839,17 @@ export function useAgriPointage() {
   // Récolte (Harvest)
   const allRecoltes = useMemo(() => {
     void updateTick;
-    return storage.getRecoltes(activeCompanyId);
-  }, [activeCompanyId, updateTick]);
+    return storage.getRecoltes(effectiveCompanyId);
+  }, [effectiveCompanyId, updateTick]);
 
   const addRecolte = useCallback(
     (
-      entries: Array<{
-        date: string;
-        serre_id: string;
-        serre_nom: string;
-        ouvrier_id: string;
-        numero_ouvrier: number;
-        nom_ouvrier: string;
-        caisses: number;
-        notes?: string;
-      }>,
+      entries: Parameters<typeof storage.addRecolteEntries>[1],
       author: { id: string; nom: string }
     ) => {
-      return storage.addRecolteEntries(activeCompanyId, entries, author);
+      return storage.addRecolteEntries(effectiveCompanyId, entries, author);
     },
-    [activeCompanyId]
+    [effectiveCompanyId]
   );
 
   const updateRecolte = useCallback(
@@ -845,8 +868,45 @@ export function useAgriPointage() {
   }, []);
 
   const syncRecolte = useCallback(async () => {
-    return await storage.syncRecolteWithServer(activeCompanyId);
-  }, [activeCompanyId]);
+    return await storage.syncRecolteWithServer(effectiveCompanyId);
+  }, [effectiveCompanyId]);
+
+  // Caporal Contractuel : gestion des ouvriers partagés, multi-domaines et pointage simultané
+  const saveOuvrierDomaineAffectation = useCallback(
+    (data: Parameters<typeof storage.saveOuvrierDomaineAffectation>[1]) => {
+      const res = storage.saveOuvrierDomaineAffectation(effectiveCompanyId, data);
+      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
+
+  const deleteOuvrierDomaineAffectation = useCallback(
+    (id: string) => {
+      const res = storage.deleteOuvrierDomaineAffectation(effectiveCompanyId, id);
+      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
+
+  const addCaporalContractuelOuvrier = useCallback(
+    (data: Parameters<typeof storage.addCaporalContractuelOuvrier>[1]) => {
+      const res = storage.addCaporalContractuelOuvrier(effectiveCompanyId, data);
+      if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
+
+  const batchSimultaneousPointage = useCallback(
+    (params: Parameters<typeof storage.batchSimultaneousPointage>[1]) => {
+      const res = storage.batchSimultaneousPointage(effectiveCompanyId, params);
+      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      return res;
+    },
+    [effectiveCompanyId]
+  );
 
   return {
     selectedDate,
@@ -929,5 +989,11 @@ export function useAgriPointage() {
     updateRecolte,
     deleteRecolte,
     syncRecolte,
+    // Caporal Contractuel
+    ouvrierDomaineAffectations,
+    saveOuvrierDomaineAffectation,
+    deleteOuvrierDomaineAffectation,
+    addCaporalContractuelOuvrier,
+    batchSimultaneousPointage,
   };
 }

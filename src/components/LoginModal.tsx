@@ -40,9 +40,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const roleLabel =
     currentUser.role === 'admin'
       ? 'Administrateur'
-      : currentUser.role === 'caporal_contractuelles'
-      ? 'Caporal (Contractuelles)'
-      : 'Caporal (Récolte)';
+      : currentUser.role === 'caporal_contractuel'
+        ? 'Caporal Contractuel'
+        : currentUser.role === 'caporal_contractuelles'
+          ? 'Caporal (Contractuelles)'
+          : currentUser.role === 'lecteur'
+            ? 'Lecteur (Lecture seule)'
+            : 'Caporal (Récolte)';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
