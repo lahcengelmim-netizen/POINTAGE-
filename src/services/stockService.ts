@@ -50,6 +50,23 @@ export function generateIdempotencyKey(): string {
   return `idem_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 }
 
+function getCurrentUserRole(): string {
+  try {
+    const rawUser = localStorage.getItem('agripointage_current_user_v1');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      if (parsed?.role) return String(parsed.role).trim().toLowerCase();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function isCurrentUserReadOnly(): boolean {
+  return getCurrentUserRole() === 'lecteur';
+}
+
 function getActiveCompanyId(): string | null {
   try {
     const rawUser = localStorage.getItem('agripointage_current_user_v1');
@@ -117,9 +134,19 @@ async function getAuthHeaders(overrides?: { accessToken?: string; companyId?: st
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.access_token) {
       headers['Authorization'] = `Bearer ${session.access_token}`;
+      return headers;
     }
   } catch {
     // Aucune session active : le serveur rejettera avec HTTP 401
+  }
+
+  if (typeof import.meta !== 'undefined' && (import.meta as any).env && !(import.meta as any).env.VITE_SUPABASE_URL) {
+    const role = getCurrentUserRole();
+    if (role === 'lecteur') {
+      headers['Authorization'] = 'Bearer dev_lecteur_token';
+    } else if (role === 'admin') {
+      headers['Authorization'] = 'Bearer dev_admin_token';
+    }
   }
 
   return headers;
@@ -191,6 +218,9 @@ export async function importInitialStock(
   error?: string;
   is_duplicate_replay?: boolean;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   try {
     const headers = await getAuthHeaders();
     const res = await fetch('/api/stock/import-initial', {
@@ -215,6 +245,9 @@ export async function createProduit(
   seuil_minimum: number = 5,
   stock_initial: number = 0
 ): Promise<{ success: boolean; produit?: StockProduit; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -276,6 +309,9 @@ export async function updateProduit(
   unite: string,
   seuil_minimum: number = 5
 ): Promise<{ success: boolean; produit?: StockProduit; error?: string; message?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -313,6 +349,9 @@ export async function updateProduit(
 export async function deleteProduit(
   id: string
 ): Promise<{ success: boolean; message?: string; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -354,6 +393,9 @@ export async function resetStockCatalogue(): Promise<{
   message?: string;
   error?: string;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   try {
     const headers = await getAuthHeaders();
     const res = await fetch('/api/stock/reset-catalogue', {
@@ -381,6 +423,9 @@ export async function addEntree(params: {
   observation?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; mouvement?: StockMouvement; nouveau_stock?: number; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const idempotencyKey = params.idempotencyKey || generateIdempotencyKey();
   let lastStatus: number | undefined;
@@ -427,6 +472,9 @@ export async function addSortie(params: {
   observation?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; mouvement?: StockMouvement; nouveau_stock?: number; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const idempotencyKey = params.idempotencyKey || generateIdempotencyKey();
   let lastStatus: number | undefined;
@@ -480,6 +528,9 @@ export async function addEntreeBatch(params: {
   observation?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; count?: number; reference_document?: string; message?: string; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const idempotencyKey = params.idempotencyKey || generateIdempotencyKey();
   let lastStatus: number | undefined;
@@ -526,6 +577,9 @@ export async function addSortieBatch(params: {
   observation?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; count?: number; reference_document?: string; message?: string; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const idempotencyKey = params.idempotencyKey || generateIdempotencyKey();
   let lastStatus: number | undefined;
@@ -579,6 +633,9 @@ export async function addCorrection(params: {
   observation?: string;
   idempotencyKey?: string;
 }): Promise<{ success: boolean; mouvement?: StockMouvement; nouveau_stock?: number; error?: string; offlineQueued?: boolean }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Accès refusé : le compte Lecteur est en lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const idempotencyKey = params.idempotencyKey || generateIdempotencyKey();
   let lastStatus: number | undefined;
@@ -680,11 +737,27 @@ export async function flushStockSyncQueue(options?: {
     return summary;
   }
 
+  if (isCurrentUserReadOnly()) {
+    return summary;
+  }
+
   const targetCompany = options?.companyId || getActiveCompanyId() || undefined;
-  const ops = getOutboxOps(OUTBOX_KEYS.STOCK).filter(
+  const rawOps = getOutboxOps(OUTBOX_KEYS.STOCK).filter(
     (op) => !targetCompany || !op.companyId || op.companyId === targetCompany
   );
-  if (ops.length === 0) return summary;
+  if (rawOps.length === 0) return summary;
+
+  // Ordre FK strict : 1) upserts stock_produits -> 2) stock_mouvements -> 3) deletes stock_produits
+  const ops = [...rawOps].sort((a, b) => {
+    const rank = (op: typeof a) => {
+      if (op.table === 'stock_produits' && op.action !== 'delete') return 10;
+      if (op.table === 'stock_mouvements') return 20;
+      if (op.table === 'stock_produits' && op.action === 'delete') return 30;
+      return 25;
+    };
+    const diff = rank(a) - rank(b);
+    return diff !== 0 ? diff : a.createdAt - b.createdAt;
+  });
 
   const prefix = options?.baseUrl || '';
   const confirmedIds: string[] = [];

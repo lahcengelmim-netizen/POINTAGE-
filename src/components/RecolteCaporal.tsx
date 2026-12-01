@@ -427,13 +427,9 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
   // --------------------------------------------------------------------------
   const myDailyRecoltes = useMemo(() => {
     return recoltes
-      .filter((r) => {
-        if (r.date !== selectedDate) return false;
-        if (currentUser.role === 'admin') return true;
-        return r.created_by_id === currentUser.id;
-      })
+      .filter((r) => r.date === selectedDate)
       .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
-  }, [recoltes, selectedDate, currentUser]);
+  }, [recoltes, selectedDate]);
 
   const myTotals = useMemo(() => {
     const totalCaisses = myDailyRecoltes.reduce((acc, r) => acc + (Number(r.caisses) || 0), 0);
@@ -451,12 +447,16 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
   const [editingEntry, setEditingEntry] = useState<RecolteEntry | null>(null);
   const [editCaissesValue, setEditCaissesValue] = useState('');
   const [editSerreIdValue, setEditSerreIdValue] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [pendingDeleteEntry, setPendingDeleteEntry] = useState<RecolteEntry | null>(null);
 
   const handleOpenEditEntry = (entry: RecolteEntry) => {
     if (currentUser.role !== 'admin' && entry.created_by_id !== currentUser.id) {
-      alert('Vous ne pouvez modifier que vos propres enregistrements.');
+      setFeedback({ type: 'error', text: 'Vous ne pouvez modifier que vos propres enregistrements.' });
+      setTimeout(() => setFeedback(null), 3500);
       return;
     }
+    setEditError(null);
     setEditingEntry(entry);
     setEditCaissesValue(entry.caisses.toString());
     setEditSerreIdValue(entry.serre_id);
@@ -465,10 +465,11 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
   const handleSaveEditedEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingEntry) return;
+    setEditError(null);
 
     const parsed = parseFloat(editCaissesValue.replace(',', '.'));
     if (isNaN(parsed) || parsed <= 0) {
-      alert('Nombre de caisses invalide (doit être > 0).');
+      setEditError('Nombre de caisses invalide (doit être > 0).');
       return;
     }
 
@@ -486,33 +487,39 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
     );
 
     if (!res.success) {
-      alert(res.error || 'Erreur lors de la modification.');
+      setEditError(res.error || 'Erreur lors de la modification.');
       return;
     }
 
-    if (onSync) onSync().catch(() => {});
+    if (onSync) {
+      onSync().catch((err) => console.warn('[recolte:sync] Échec sync après modification:', err));
+    }
 
     setEditingEntry(null);
+    setEditError(null);
     setFeedback({ type: 'success', text: '✓ Saisie modifiée avec succès.' });
     setTimeout(() => setFeedback(null), 3000);
   };
 
   const handleDeleteEntry = (entry: RecolteEntry) => {
     if (currentUser.role !== 'admin' && entry.created_by_id !== currentUser.id) {
-      alert('Vous ne pouvez supprimer que vos propres enregistrements.');
+      setFeedback({ type: 'error', text: 'Vous ne pouvez supprimer que vos propres enregistrements.' });
+      setTimeout(() => setFeedback(null), 3500);
       return;
     }
+    setPendingDeleteEntry(entry);
+  };
 
-    if (
-      window.confirm(
-        `Supprimer la saisie de ${entry.caisses} caisse(s) pour #${entry.numero_ouvrier} ${entry.nom_ouvrier} (${entry.serre_nom}) ?`
-      )
-    ) {
-      onDeleteRecolte(entry.id);
-      if (onSync) onSync().catch(() => {});
-      setFeedback({ type: 'info', text: 'Saisie supprimée.' });
-      setTimeout(() => setFeedback(null), 3000);
+  const confirmDeleteEntry = () => {
+    if (!pendingDeleteEntry) return;
+    const target = pendingDeleteEntry;
+    setPendingDeleteEntry(null);
+    onDeleteRecolte(target.id);
+    if (onSync) {
+      onSync().catch((err) => console.warn('[recolte:sync] Échec sync après suppression:', err));
     }
+    setFeedback({ type: 'info', text: 'Saisie supprimée.' });
+    setTimeout(() => setFeedback(null), 3000);
   };
 
   const handleTriggerSync = async () => {
@@ -1238,6 +1245,29 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
+                {pendingDeleteEntry && (
+                  <div className="p-3 bg-red-50 border-b-2 border-red-200 space-y-2 text-xs">
+                    <p className="font-bold text-red-950">
+                      Confirmer la suppression de {pendingDeleteEntry.caisses} caisse(s) pour #{pendingDeleteEntry.numero_ouvrier} {pendingDeleteEntry.nom_ouvrier} ({pendingDeleteEntry.serre_nom}) ?
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeleteEntry(null)}
+                        className="flex-1 bg-white border border-slate-300 text-slate-700 py-1.5 rounded-lg font-bold cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                      <button
+                        type="button"
+                        onClick={confirmDeleteEntry}
+                        className="flex-1 bg-red-600 text-white py-1.5 rounded-lg font-black cursor-pointer"
+                      >
+                        Supprimer
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {myDailyRecoltes.map((entry) => (
                   <div
                     key={entry.id}
@@ -1331,6 +1361,12 @@ export const RecolteCaporal: React.FC<RecolteCaporalProps> = ({
                 </strong>
               </p>
             </div>
+
+            {editError && (
+              <div className="p-2 bg-red-50 border border-red-200 text-red-900 rounded-xl text-[11px] font-bold">
+                {editError}
+              </div>
+            )}
 
             <form onSubmit={handleSaveEditedEntry} className="space-y-3">
               <div>

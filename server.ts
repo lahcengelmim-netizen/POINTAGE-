@@ -15,6 +15,21 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { extractRecolteNotebookFromImages, RecolteOcrServiceError } from './server/recolteOcrService';
 import { computeNotebookContentSignature, getShortImportHash } from './src/utils/recoltePhotoOcr';
+import {
+  encodeOuvrierNotesWithMeta,
+  hydrateContractuelOuvrier,
+  encodeReplacementMetaInText,
+  hydrateContractuelPointage,
+  hydrateContractuelActivite,
+} from './src/utils/contractuelMeta';
+import {
+  appendHistorique,
+  buildHistoriqueEntry,
+  computeWorkDurationHours,
+  isTarifModifie,
+  normalizeStatutValidation,
+  roundAmount,
+} from './src/utils/contractuelWorkflow';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -703,6 +718,227 @@ app.get('/api/debug-config', async (req: Request, res: Response) => {
     res.json({ projectId });
   } catch (err) {
     res.status(500).json({ error: 'Erreur diagnostic' });
+  }
+});
+
+const DIAGNOSTIC_TABLES = [
+  'companies',
+  'profiles',
+  'domaines',
+  'serres',
+  'ouvriers',
+  'taches',
+  'pointages',
+  'affectations',
+  'tache_serres',
+  'tache_serre_configs',
+  'ouvrier_domaine_affectations',
+  'recolte_entries',
+  'recolte_photo_import_batches',
+  'gazoil_config',
+  'gazoil_configs',
+  'gazoil_mouvements',
+  'heures_supplementaires',
+  'taches_supplementaires',
+  'stock_produits',
+  'stock_mouvements',
+  'contractuels_contrats',
+  'contractuels_ouvriers',
+  'contractuels_pointages',
+  'contractuels_activites',
+  'contractuels_validation_logs',
+  'paiement_tariffs',
+  'paiement_export_snapshots',
+  'paiement_day_overrides',
+] as const;
+
+// Diagnostic complet lecture seule (Admin uniquement, actif en dev et en production, sans aucune exposition de secret)
+app.get('/api/sync-diagnostics', async (req: Request, res: Response) => {
+  const auth = await authenticateAdmin(req);
+  if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error || 'Non autorisé' });
+  }
+
+  const companyId = auth.admin.company_id;
+  const projectId = supabaseUrl ? new URL(supabaseUrl).hostname.split('.')[0] : 'non-défini';
+  const hasGeminiKey = Boolean(cleanEnv(process.env.GEMINI_API_KEY));
+
+  try {
+    if (!isSupabaseConfiguredServer) {
+      const localDb = createLocalDbClient();
+      const tables = await Promise.all(
+        DIAGNOSTIC_TABLES.map(async (table) => {
+          const filterCol = table === 'companies' ? 'id' : 'company_id';
+          const { data } = await localDb.from(table).select('*').eq(filterCol, companyId);
+          return {
+            table,
+            exists: true,
+            count: Array.isArray(data) ? data.length : 0,
+            status: 'local_mode',
+          };
+        })
+      );
+      return res.json({
+        success: true,
+        timestamp: new Date().toISOString(),
+        environment: process.env.NODE_ENV || 'development',
+        companyId,
+        supabase: {
+          projectId,
+          hasSupabaseUrl: Boolean(supabaseUrl),
+          hasAnonKey: Boolean(supabaseAnonKey),
+          hasServiceRoleKey: Boolean(serviceRoleKey),
+          hasGeminiKey,
+          isSupabaseConfiguredServer: false,
+        },
+        tables,
+        rpcs: [
+          { name: 'commit_recolte_photo_import', exists: false, status: 'local_mode' },
+          { name: 'void_recolte_photo_batches_if_empty', exists: false, status: 'local_mode' },
+        ],
+        missingTables: [],
+        missingRpcs: [],
+      });
+    }
+
+    const probeClient = supabaseAdmin || auth.supabaseClient;
+    const tables = await Promise.all(
+      DIAGNOSTIC_TABLES.map(async (table) => {
+        try {
+          const filterCol = table === 'companies' ? 'id' : 'company_id';
+          const { count, error } = await probeClient
+            .from(table)
+            .select('*', { count: 'exact', head: true })
+            .eq(filterCol, companyId);
+
+          if (error) {
+            const msg = String(error.message || '');
+            const code = String(error.code || '');
+            const isMissing =
+              code === '42P01' ||
+              code === 'PGRST205' ||
+              /does not exist|schema cache|could not find the table/i.test(msg);
+            return {
+              table,
+              exists: !isMissing,
+              count: null,
+              status: isMissing ? 'missing_table' : 'error',
+              error: msg,
+            };
+          }
+
+          return {
+            table,
+            exists: true,
+            count: typeof count === 'number' ? count : 0,
+            status: 'ok',
+          };
+        } catch (err: any) {
+          return {
+            table,
+            exists: false,
+            count: null,
+            status: 'error',
+            error: err?.message || 'Erreur sonde table',
+          };
+        }
+      })
+    );
+
+    // Sondes RPC strictement non-mutantes (p_company_id='' lève validation ERRCODE 22023 avant toute lecture/écriture)
+    const probeRpcCommit = async () => {
+      try {
+        const { error } = await probeClient.rpc('commit_recolte_photo_import', {
+          p_batch_id: '',
+          p_company_id: '',
+          p_content_signature: '',
+          p_raw_files_hash: null,
+          p_date: '',
+          p_domaine_id: null,
+          p_type_operation: 'RECOLTE',
+          p_total_caisses: 0,
+          p_workers_count: 0,
+          p_admin_id: '',
+          p_admin_nom: '',
+          p_entries: [],
+        });
+        if (!error || error.code === '22023') {
+          return { name: 'commit_recolte_photo_import', exists: true, status: 'ok' };
+        }
+        const msg = String(error.message || '');
+        const isMissing =
+          error.code === 'PGRST202' ||
+          error.code === '42883' ||
+          /could not find the function|does not exist/i.test(msg);
+        return {
+          name: 'commit_recolte_photo_import',
+          exists: !isMissing,
+          status: isMissing ? 'missing_rpc' : 'error',
+          error: msg,
+        };
+      } catch (err: any) {
+        return {
+          name: 'commit_recolte_photo_import',
+          exists: false,
+          status: 'error',
+          error: err?.message || 'Erreur sonde RPC',
+        };
+      }
+    };
+
+    const probeRpcVoid = async () => {
+      try {
+        const { error } = await probeClient.rpc('void_recolte_photo_batches_if_empty', {
+          p_company_id: '',
+          p_batch_ids: [],
+          p_admin_id: null,
+        });
+        if (!error || error.code === '22023') {
+          return { name: 'void_recolte_photo_batches_if_empty', exists: true, status: 'ok' };
+        }
+        const msg = String(error.message || '');
+        const isMissing =
+          error.code === 'PGRST202' ||
+          error.code === '42883' ||
+          /could not find the function|does not exist/i.test(msg);
+        return {
+          name: 'void_recolte_photo_batches_if_empty',
+          exists: !isMissing,
+          status: isMissing ? 'missing_rpc' : 'error',
+          error: msg,
+        };
+      } catch (err: any) {
+        return {
+          name: 'void_recolte_photo_batches_if_empty',
+          exists: false,
+          status: 'error',
+          error: err?.message || 'Erreur sonde RPC',
+        };
+      }
+    };
+
+    const rpcs = await Promise.all([probeRpcCommit(), probeRpcVoid()]);
+
+    return res.json({
+      success: true,
+      timestamp: new Date().toISOString(),
+      environment: process.env.NODE_ENV || 'development',
+      companyId,
+      supabase: {
+        projectId,
+        hasSupabaseUrl: Boolean(supabaseUrl),
+        hasAnonKey: Boolean(supabaseAnonKey),
+        hasServiceRoleKey: Boolean(serviceRoleKey),
+        hasGeminiKey,
+        isSupabaseConfiguredServer: true,
+      },
+      tables,
+      rpcs,
+      missingTables: tables.filter((t) => !t.exists).map((t) => t.table),
+      missingRpcs: rpcs.filter((r) => !r.exists).map((r) => r.name),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Erreur diagnostic serveur.' });
   }
 });
 
@@ -1539,8 +1775,7 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
     // 1. Lire l'état distant autoritatif sans perte
     const remoteRows = await fetchAllPaginated(dbClient, 'recolte_entries', companyId);
 
-    // 2. Fusionner de manière non destructive d'éventuelles données historiques présentes dans recolte_db.json
-    const db = readDB();
+    // 2. Construire l'index distant (en mode Supabase réel, ne jamais injecter data/recolte_db.json)
     const map = new Map<string, any>();
     for (const row of remoteRows) {
       if (row?.id) map.set(row.id, row);
@@ -1573,15 +1808,18 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
       }
     }
 
-    const legacyToSeed: any[] = [];
-    for (const localRow of (db.recoltes || []).filter((r) => r && r.company_id === companyId)) {
-      if (localRow?.id && !map.has(localRow.id)) {
-        map.set(localRow.id, localRow);
-        legacyToSeed.push(localRow);
+    if (!isSupabaseConfiguredServer) {
+      const db = readDB();
+      const legacyToSeed: any[] = [];
+      for (const localRow of (db.recoltes || []).filter((r) => r && r.company_id === companyId)) {
+        if (localRow?.id && !map.has(localRow.id)) {
+          map.set(localRow.id, localRow);
+          legacyToSeed.push(localRow);
+        }
       }
-    }
-    if (legacyToSeed.length > 0) {
-      await upsertRecolteEntriesToDb(dbClient, companyId, legacyToSeed, auth.user.id);
+      if (legacyToSeed.length > 0) {
+        await upsertRecolteEntriesToDb(dbClient, companyId, legacyToSeed, auth.user.id);
+      }
     }
 
     // 3a. Traiter atomiquement les lots d'import carnet photo (résistant aux imports simultanés)
@@ -1701,11 +1939,13 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
       );
     }
 
-    // 5. Miroir local non destructif (préserve les autres sociétés)
-    const freshDb = readDB();
-    const otherCompanies = (freshDb.recoltes || []).filter((r) => r.company_id !== companyId);
-    freshDb.recoltes = [...otherCompanies, ...filtered];
-    writeDB(freshDb);
+    // 5. Miroir local non destructif uniquement en mode local hors Supabase
+    if (!isSupabaseConfiguredServer) {
+      const freshDb = readDB();
+      const otherCompanies = (freshDb.recoltes || []).filter((r) => r.company_id !== companyId);
+      freshDb.recoltes = [...otherCompanies, ...filtered];
+      writeDB(freshDb);
+    }
 
     res.json({
       success: true,
@@ -1727,9 +1967,15 @@ app.post('/api/recolte/sync', async (req: Request, res: Response) => {
   }
 });
 
-// Récupérer les récoltes
+// Récupérer les récoltes (Admin, Caporal Récolte ou Lecteur en lecture seule)
 app.get('/api/recolte', async (req: Request, res: Response) => {
-  const auth = await authenticateCaporalOrAdmin(req);
+  let auth: any = await authenticateCaporalOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
   if (!auth.authenticated || !auth.user) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -2152,9 +2398,9 @@ app.get('/api/taches', async (req: Request, res: Response) => {
   }
 });
 
-// Récupérer les utilisateurs de l'entreprise (Admin actif requis, sans sels ni hashs)
+// Récupérer les utilisateurs de l'entreprise (Admin actif ou Lecteur en consultation seule, sans sels ni hashs)
 app.get('/api/users', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -2633,6 +2879,22 @@ async function authenticateAdmin(req: Request): Promise<{
     };
   }
 
+  if (
+    isDevTokensEnabled() &&
+    (STATIC_LECTEUR_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_DEV_TOKENS.has(token) ||
+      STATIC_CONTRACTUEL_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token))
+  ) {
+    return {
+      authenticated: false,
+      error: STATIC_LECTEUR_DEV_TOKENS.has(token)
+        ? 'Action interdite : le compte Lecteur est strictement en lecture seule.'
+        : 'Action interdite : rôle Administrateur actif requis.',
+      statusCode: 403,
+    };
+  }
+
   if (!isThreePartJwt(token)) {
     return { authenticated: false, error: 'Jeton de session invalide.', statusCode: 401 };
   }
@@ -2661,12 +2923,6 @@ async function authenticateAdmin(req: Request): Promise<{
 
     if (!profile) {
       return { authenticated: false, error: 'Profil utilisateur introuvable dans la base de données.', statusCode: 403 };
-    }
-
-    const userEmail = (user.email || '').toLowerCase();
-    const isTariq = userEmail === 'tariq@caporal.com' || String((profile as any).username || '').toLowerCase() === 'tariq';
-    if (isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles') {
-      return { authenticated: false, error: 'Action interdite : ce compte est strictement réservé au module Contractuelles.', statusCode: 403 };
     }
 
     if (profile.role !== 'admin' || profile.actif === false) {
@@ -2763,6 +3019,21 @@ async function authenticateCaporalOrAdmin(req: Request): Promise<{
     };
   }
 
+  if (
+    isDevTokensEnabled() &&
+    (STATIC_LECTEUR_DEV_TOKENS.has(token) ||
+      STATIC_CONTRACTUEL_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_CONTRACTUEL_DEV_TOKENS.has(token))
+  ) {
+    return {
+      authenticated: false,
+      error: STATIC_LECTEUR_DEV_TOKENS.has(token)
+        ? 'Action interdite : le compte Lecteur est strictement en lecture seule.'
+        : 'Action interdite : ce compte ne possède pas d\'autorisation sur ce module.',
+      statusCode: 403,
+    };
+  }
+
   if (!isThreePartJwt(token)) {
     return { authenticated: false, error: 'Jeton de session invalide.', statusCode: 401 };
   }
@@ -2787,12 +3058,6 @@ async function authenticateCaporalOrAdmin(req: Request): Promise<{
 
     if (profileError || !profile) {
       return { authenticated: false, error: 'Profil utilisateur introuvable dans la base de données.', statusCode: 403 };
-    }
-
-    const userEmail = (user.email || '').toLowerCase();
-    const isTariq = userEmail === 'tariq@caporal.com' || String((profile as any).username || '').toLowerCase() === 'tariq';
-    if (isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles') {
-      return { authenticated: false, error: 'Action interdite : ce compte est strictement réservé au module Contractuelles.', statusCode: 403 };
     }
 
     if (profile.actif === false) {
@@ -2909,6 +3174,21 @@ async function authenticateCaporalContractuelOrAdmin(req: Request): Promise<{
     };
   }
 
+  if (
+    isDevTokensEnabled() &&
+    (STATIC_LECTEUR_DEV_TOKENS.has(token) ||
+      STATIC_CAPORAL_DEV_TOKENS.has(token) ||
+      STATIC_CONTRACTUEL_DEV_TOKENS.has(token))
+  ) {
+    return {
+      authenticated: false,
+      error: STATIC_LECTEUR_DEV_TOKENS.has(token)
+        ? 'Action interdite : le compte Lecteur est strictement en lecture seule.'
+        : 'Action interdite : rôle non autorisé.',
+      statusCode: 403,
+    };
+  }
+
   if (!isThreePartJwt(token)) {
     return { authenticated: false, error: 'Jeton de session invalide ou rôle non autorisé.', statusCode: 401 };
   }
@@ -2933,12 +3213,6 @@ async function authenticateCaporalContractuelOrAdmin(req: Request): Promise<{
 
     if (profileError || !profile) {
       return { authenticated: false, error: 'Profil utilisateur introuvable.', statusCode: 403 };
-    }
-
-    const userEmail = (user.email || '').toLowerCase();
-    const isTariq = userEmail === 'tariq@caporal.com' || String((profile as any).username || '').toLowerCase() === 'tariq';
-    if (isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles') {
-      return { authenticated: false, error: 'Accès interdit : ce compte relève d’un autre module.', statusCode: 403 };
     }
 
     if (profile.actif === false) {
@@ -3101,17 +3375,16 @@ async function authenticateActiveUser(req: Request): Promise<{
       };
     }
 
-    const userEmail = (user.email || '').toLowerCase();
-    const isTariq = userEmail === 'tariq@caporal.com' || String(profile.username || '').toLowerCase() === 'tariq';
+    const rawRole = String(profile.role || '').trim();
     const effectiveRole: any =
-      profile.role === 'caporal_contractuel' || profile.module_attribue === 'caporal_contractuel'
-        ? 'caporal_contractuel'
-        : isTariq || profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles'
-          ? (profile.role === 'admin' && !isTariq ? 'admin' : 'caporal_contractuelles')
-          : profile.role === 'admin'
-            ? 'admin'
-            : profile.role === 'lecteur'
-              ? 'lecteur'
+      rawRole === 'admin'
+        ? 'admin'
+        : rawRole === 'lecteur'
+          ? 'lecteur'
+          : rawRole === 'caporal_contractuel' || profile.module_attribue === 'caporal_contractuel'
+            ? 'caporal_contractuel'
+            : rawRole === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles'
+              ? 'caporal_contractuelles'
               : 'caporal';
 
     return {
@@ -3131,9 +3404,39 @@ async function authenticateActiveUser(req: Request): Promise<{
   }
 }
 
-// 1. GET /api/stock : Récupérer le catalogue et le stock actuel consolidé depuis PostgreSQL
+async function authenticateAdminOrLecteurReadOnly(req: Request): Promise<{
+  authenticated: boolean;
+  error?: string;
+  statusCode?: number;
+  admin?: { id: string; nom: string; role: 'admin' | 'lecteur'; company_id: string };
+  supabaseClient?: any;
+}> {
+  const active = await authenticateActiveUser(req);
+  if (!active.authenticated || !active.user || !active.supabaseClient) {
+    return { authenticated: false, error: active.error, statusCode: active.statusCode || 401 };
+  }
+  if (active.user.role !== 'admin' && active.user.role !== 'lecteur') {
+    return {
+      authenticated: false,
+      error: 'Action interdite : rôle Administrateur ou Lecteur requis.',
+      statusCode: 403,
+    };
+  }
+  return {
+    authenticated: true,
+    admin: {
+      id: active.user.id,
+      nom: active.user.nom,
+      role: active.user.role,
+      company_id: active.user.company_id,
+    },
+    supabaseClient: active.supabaseClient,
+  };
+}
+
+// 1. GET /api/stock : Récupérer le catalogue et le stock actuel consolidé depuis PostgreSQL (Admin ou Lecteur)
 app.get('/api/stock', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -4357,9 +4660,9 @@ app.post('/api/stock/correction', async (req: Request, res: Response) => {
   });
 });
 
-// 7. GET /api/stock/mouvements : Récupérer l'historique des mouvements avec filtres (PostgreSQL Only)
+// 7. GET /api/stock/mouvements : Récupérer l'historique des mouvements avec filtres (Admin ou Lecteur)
 app.get('/api/stock/mouvements', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -4917,17 +5220,19 @@ async function fetchMergedHeuresSupplementaires(
     byId.set(decoded.id, decoded);
   }
 
-  // Inclure les données historiques archivées sans écraser les lignes Supabase
-  try {
-    const local = readDB();
-    const histRows = filterHistoricalRows(local.heures_supplementaires || [], companyId, filters);
-    for (const h of histRows) {
-      if (!byId.has(h.id)) {
-        byId.set(h.id, decodeSuppRecord(h));
+  // En mode local uniquement, fusionner les données historiques archivées sans écraser les lignes distantes
+  if (!isSupabaseConfiguredServer) {
+    try {
+      const local = readDB();
+      const histRows = filterHistoricalRows(local.heures_supplementaires || [], companyId, filters);
+      for (const h of histRows) {
+        if (!byId.has(h.id)) {
+          byId.set(h.id, decodeSuppRecord(h));
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 
   return Array.from(byId.values()).sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
@@ -4977,17 +5282,19 @@ async function fetchMergedTachesSupplementaires(
     byId.set(decoded.id, decoded);
   }
 
-  // Inclure les données historiques archivées sans écraser les lignes Supabase
-  try {
-    const local = readDB();
-    const histRows = filterHistoricalRows(local.taches_supplementaires || [], companyId, filters);
-    for (const t of histRows) {
-      if (!byId.has(t.id)) {
-        byId.set(t.id, decodeSuppRecord({ ...t, type: 'tache' }));
+  // En mode local uniquement, fusionner les données historiques archivées sans écraser les lignes distantes
+  if (!isSupabaseConfiguredServer) {
+    try {
+      const local = readDB();
+      const histRows = filterHistoricalRows(local.taches_supplementaires || [], companyId, filters);
+      for (const t of histRows) {
+        if (!byId.has(t.id)) {
+          byId.set(t.id, decodeSuppRecord({ ...t, type: 'tache' }));
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 
   return Array.from(byId.values()).sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
@@ -5154,9 +5461,9 @@ app.get('/api/ouvriers', async (req: Request, res: Response) => {
 // SECTION 1 : HEURES SUPPLÉMENTAIRES (RÉSERVÉ EXCLUSIVEMENT À ADMIN)
 // =========================================================================
 
-// 1. GET /api/heures-supplementaires : Consultation filtrée des heures sup (ADMIN ONLY)
+// 1. GET /api/heures-supplementaires : Consultation filtrée des heures sup (Admin ou Lecteur)
 app.get('/api/heures-supplementaires', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -5606,9 +5913,9 @@ app.delete('/api/heures-supplementaires/:id', async (req: Request, res: Response
 
 const tachesIdempotencyCache = new Map<string, { createdAt: number; payload: any }>();
 
-// 1. GET /api/taches-supplementaires : Consultation filtrée des tâches sup (ADMIN ONLY)
+// 1. GET /api/taches-supplementaires : Consultation filtrée des tâches sup (Admin ou Lecteur)
 app.get('/api/taches-supplementaires', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -5922,6 +6229,9 @@ app.put('/api/taches-supplementaires/:id', async (req: Request, res: Response) =
     let existingLocalIdx = -1;
     let localDbCache: any = null;
     if (!existingDbRow) {
+      if (isSupabaseConfiguredServer) {
+        return res.status(404).json({ success: false, error: 'Tâche supplémentaire introuvable.' });
+      }
       localDbCache = readDB();
       existingLocalIdx = (localDbCache.taches_supplementaires || []).findIndex(
         (x: any) => x.id === id && (!x.company_id || x.company_id === companyId)
@@ -6067,7 +6377,7 @@ app.delete('/api/taches-supplementaires/:id', async (req: Request, res: Response
 // =========================================================================
 
 app.get('/api/supplementaires/recap', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -6290,7 +6600,7 @@ app.get('/api/supplementaires/recap', async (req: Request, res: Response) => {
 // =========================================================================
 
 app.get('/api/supplementaires', async (req: Request, res: Response) => {
-  const auth = await authenticateAdmin(req);
+  const auth = await authenticateAdminOrLecteurReadOnly(req);
   if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -6368,9 +6678,19 @@ app.delete('/api/supplementaires/:id', async (req: Request, res: Response) => {
     const companyId = auth.admin.company_id;
     const schemaInfo = await getSupplementairesSchemaInfo();
 
-    await dbClient.from('heures_supplementaires').delete().eq('id', id).eq('company_id', companyId);
+    const { error: errHeures } = await dbClient
+      .from('heures_supplementaires')
+      .delete()
+      .eq('id', id)
+      .eq('company_id', companyId);
+    if (errHeures) throw new Error('Erreur suppression heures_supplementaires: ' + errHeures.message);
     if (schemaInfo.hasTachesTable) {
-      await dbClient.from('taches_supplementaires').delete().eq('id', id).eq('company_id', companyId);
+      const { error: errTaches } = await dbClient
+        .from('taches_supplementaires')
+        .delete()
+        .eq('id', id)
+        .eq('company_id', companyId);
+      if (errTaches) throw new Error('Erreur suppression taches_supplementaires: ' + errTaches.message);
     }
     return res.json({ success: true, message: 'Opération supprimée.' });
   } catch (err: any) {
@@ -6481,13 +6801,11 @@ async function authenticateContractuelCaporalOrAdmin(req: Request): Promise<{
       return { authenticated: false, error: 'Action interdite : compte utilisateur inactif.', statusCode: 403 };
     }
 
-    const userEmail = (authUser.email || '').toLowerCase();
-    const isTariq = userEmail === 'tariq@caporal.com' || String(profile.username || '').toLowerCase() === 'tariq';
+    const isAdmin = profile.role === 'admin';
     const isContractuelCaporal =
-      profile.role === 'caporal_contractuelles' ||
-      profile.module_attribue === 'contractuelles' ||
-      isTariq;
-    const isAdmin = !isContractuelCaporal && profile.role === 'admin';
+      !isAdmin &&
+      profile.role !== 'lecteur' &&
+      (profile.role === 'caporal_contractuelles' || profile.module_attribue === 'contractuelles');
 
     if (!isAdmin && !isContractuelCaporal) {
       return {
@@ -6537,9 +6855,15 @@ async function authenticateContractuelCaporalOrAdmin(req: Request): Promise<{
 // CATALOGUE DES CONTRATS & TARIFS DE RÉFÉRENCE
 // =========================================================================
 
-// GET /api/contractuels/contrats : Liste des contrats du catalogue
+// GET /api/contractuels/contrats : Liste des contrats du catalogue (Admin, Caporal Contractuelles ou Lecteur)
 app.get('/api/contractuels/contrats', async (req: Request, res: Response) => {
-  const auth = await authenticateContractuelCaporalOrAdmin(req);
+  let auth: any = await authenticateContractuelCaporalOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
   if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -6897,9 +7221,272 @@ const DEMO_CONTRACTUEL_NAMES = [
   'AIT ALI SAID',
 ];
 
-// 1. GET /api/contractuels/ouvriers : Liste des ouvriers contractuels
+const DEFAULT_CONTRACTUEL_TACHES = [
+  { id: 'tch_roulement', code: 'ROUL01', nom: 'ROULEMENT', couleur: '#0d9488', actif: true },
+  { id: 'tch_ebourgeonnage', code: 'EB01', nom: 'ÉBOURGEONNAGE', couleur: '#ea580c', actif: true },
+  { id: 'tch_effeuillage', code: 'E01', nom: 'EFFEUILLAGE', couleur: '#2563eb', actif: true },
+  { id: 'tch_attache', code: 'AT01', nom: 'ATTACHE / PALISSAGE', couleur: '#0284c7', actif: true },
+  { id: 'tch_recolte', code: 'R01', nom: 'RÉCOLTE', couleur: '#16a34a', actif: true },
+  { id: 'tch_traitement_phyto', code: 'PHY01', nom: 'TRAITEMENT PHYTO', couleur: '#dc2626', actif: true },
+  { id: 'tch_entretien', code: 'EN01', nom: 'ENTRETIEN', couleur: '#d97706', actif: true },
+  { id: 'tch_plantation', code: 'P01', nom: 'PLANTATION', couleur: '#7c3aed', actif: true },
+];
+
+const CONTRACTUEL_OUVRIER_SQL_COLS = new Set([
+  'id',
+  'company_id',
+  'nom',
+  'prenom',
+  'nom_complet',
+  'matricule',
+  'domaine_id',
+  'serre_id',
+  'mode_remuneration',
+  'prix_convenu',
+  'unite',
+  'actif',
+  'telephone',
+  'notes',
+  'created_at',
+  'updated_at',
+]);
+
+const CONTRACTUEL_POINTAGE_SQL_COLS = new Set([
+  'id',
+  'company_id',
+  'ouvrier_id',
+  'matricule',
+  'nom_complet',
+  'date',
+  'present',
+  'domaine_id',
+  'serre_id',
+  'serres_ids',
+  'serres_noms',
+  'serres_texte',
+  'taches_ids',
+  'taches_noms',
+  'taches_texte',
+  'heure_debut',
+  'heure_fin',
+  'duree_heures',
+  'tarif_initial',
+  'montant_propose',
+  'montant_valide',
+  'tarif_modifie',
+  'motif_modification',
+  'statut_validation',
+  'submitted_by_id',
+  'submitted_by_nom',
+  'submitted_at',
+  'validated_by_id',
+  'validated_by_nom',
+  'validated_at',
+  'motif_refus',
+  'historique_validations',
+  'montant_total_jour',
+  'created_by_id',
+  'created_by_nom',
+  'created_at',
+  'updated_at',
+]);
+
+const CONTRACTUEL_ACTIVITE_SQL_COLS = new Set([
+  'id',
+  'pointage_id',
+  'company_id',
+  'ouvrier_id',
+  'nom_complet',
+  'matricule',
+  'date',
+  'contrat_id',
+  'contrat_nom',
+  'tache_id',
+  'tache_nom',
+  'domaine_id',
+  'serre_id',
+  'serre_nom',
+  'serres_ids',
+  'serres_noms',
+  'serres_texte',
+  'heure_debut',
+  'heure_fin',
+  'duree_heures',
+  'tarif_initial',
+  'montant_propose',
+  'montant_valide',
+  'statut_validation',
+  'mode_remuneration',
+  'quantite',
+  'unite',
+  'prix_unitaire',
+  'montant_total',
+  'observation',
+  'created_by_id',
+  'created_by_nom',
+  'created_at',
+  'updated_at',
+]);
+
+function pickContractuelSqlCols(record: Record<string, any>, allowedCols: Set<string>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(record)) {
+    if (allowedCols.has(key) && record[key] !== undefined) {
+      out[key] = record[key];
+    }
+  }
+  return out;
+}
+
+async function safeContractuelWrite(
+  actionClient: any,
+  table: string,
+  operation: 'insert' | 'upsert' | 'update',
+  payload: Record<string, any>,
+  allowedCols: Set<string>,
+  eqFilters?: Record<string, any>
+): Promise<{ data: any; error: any }> {
+  let candidate = pickContractuelSqlCols(payload, allowedCols);
+  let attempts = 0;
+
+  while (attempts < 10) {
+    attempts++;
+    let query: any;
+    if (operation === 'insert') {
+      query = actionClient.from(table).insert(candidate).select().maybeSingle();
+    } else if (operation === 'upsert') {
+      query = actionClient.from(table).upsert(candidate, { onConflict: 'id' }).select().maybeSingle();
+    } else {
+      query = actionClient.from(table).update(candidate);
+      if (eqFilters) {
+        for (const [k, v] of Object.entries(eqFilters)) {
+          query = query.eq(k, v);
+        }
+      }
+      query = query.select().maybeSingle();
+    }
+
+    const { data, error } = await query;
+    if (!error) {
+      return { data, error: null };
+    }
+
+    const msg = String(error.message || '');
+    const missingColMatch =
+      msg.match(/Could not find the '([^']+)' column/i) ||
+      msg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
+    if (missingColMatch?.[1] && missingColMatch[1] in candidate) {
+      const nextCandidate = { ...candidate };
+      delete nextCandidate[missingColMatch[1]];
+      candidate = nextCandidate;
+      continue;
+    }
+
+    return { data: null, error };
+  }
+
+  return { data: null, error: { message: 'Trop de colonnes manquantes lors de la requête SQL.' } };
+}
+
+async function safeContractuelBatchInsert(
+  actionClient: any,
+  table: string,
+  rows: Record<string, any>[],
+  allowedCols: Set<string>
+): Promise<{ error: any }> {
+  if (!rows || rows.length === 0) return { error: null };
+  let candidates = rows.map((r) => pickContractuelSqlCols(r, allowedCols));
+  let attempts = 0;
+
+  while (attempts < 10) {
+    attempts++;
+    const { error } = await actionClient.from(table).insert(candidates);
+    if (!error) return { error: null };
+
+    const msg = String(error.message || '');
+    const missingColMatch =
+      msg.match(/Could not find the '([^']+)' column/i) ||
+      msg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
+    if (missingColMatch?.[1]) {
+      const col = missingColMatch[1];
+      candidates = candidates.map((row) => {
+        const copy = { ...row };
+        delete copy[col];
+        return copy;
+      });
+      continue;
+    }
+
+    return { error };
+  }
+  return { error: { message: 'Échec insertion batch contractuels.' } };
+}
+
+function splitCentsServer(totalDH: number, count: number): number[] {
+  if (count <= 0) return [];
+  const totalCents = Math.round(Math.max(0, Number(totalDH) || 0) * 100);
+  if (count === 1) return [totalCents / 100];
+  const base = Math.floor(totalCents / count);
+  let rem = totalCents - base * count;
+  const arr: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const extra = rem > 0 ? 1 : 0;
+    if (rem > 0) rem--;
+    arr.push((base + extra) / 100);
+  }
+  return arr;
+}
+
+// 0b. GET /api/contractuels/taches : Catalogue réel des tâches pour les Contractuelles
+app.get('/api/contractuels/taches', async (req: Request, res: Response) => {
+  let auth: any = await authenticateContractuelCaporalOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
+  if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const companyId = auth.user.company_id;
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const { data: dbTaches } = await actionClient
+      .from('taches')
+      .select('*')
+      .eq('company_id', companyId);
+
+    const db = readDB();
+    const localTaches = (db.taches || []).filter((t: any) => !t.company_id || t.company_id === companyId);
+    const mergedMap = new Map<string, any>();
+
+    DEFAULT_CONTRACTUEL_TACHES.forEach((t) => {
+      mergedMap.set(t.id, { ...t, company_id: companyId, ouvriers_autorises: 'tous' });
+    });
+    [...(localTaches || []), ...(dbTaches || [])].forEach((t: any) => {
+      if (t && t.id) {
+        mergedMap.set(t.id, { ...t, company_id: t.company_id || companyId, actif: t.actif !== false });
+      }
+    });
+
+    return res.json({ success: true, taches: Array.from(mergedMap.values()) });
+  } catch (err: any) {
+    console.error('Erreur GET /api/contractuels/taches:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 1. GET /api/contractuels/ouvriers : Liste des ouvriers contractuels (Admin, Caporal Contractuelles ou Lecteur)
 app.get('/api/contractuels/ouvriers', async (req: Request, res: Response) => {
-  const auth = await authenticateContractuelCaporalOrAdmin(req);
+  let auth: any = await authenticateContractuelCaporalOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
   if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -6938,12 +7525,26 @@ app.get('/api/contractuels/ouvriers', async (req: Request, res: Response) => {
       throw new Error('Erreur lecture PostgreSQL contractuels_ouvriers: ' + error.message);
     }
 
-    // Filtrer tout enregistrement de démonstration qui pourrait encore exister dans Supabase
-    let cleanList = (data || []).filter(
-      (o: any) =>
-        !DEMO_CONTRACTUEL_IDS.includes(o.id) &&
-        !DEMO_CONTRACTUEL_NAMES.includes(String(o.nom_complet || `${o.nom} ${o.prenom}`).trim().toUpperCase())
+    const db = readDB();
+    const localOuvMap = new Map<string, any>(
+      (db.contractuels_ouvriers || []).map((o: any) => [o.id, o])
     );
+
+    // Filtrer tout enregistrement de démonstration qui pourrait encore exister dans Supabase
+    let cleanList = (data || [])
+      .filter(
+        (o: any) =>
+          !DEMO_CONTRACTUEL_IDS.includes(o.id) &&
+          !DEMO_CONTRACTUEL_NAMES.includes(String(o.nom_complet || `${o.nom} ${o.prenom}`).trim().toUpperCase())
+      )
+      .map((o: any) => {
+        const localMatch = localOuvMap.get(o.id);
+        return hydrateContractuelOuvrier({
+          ...(localMatch || {}),
+          ...o,
+        });
+      });
+
     if (allowedDomaines) {
       cleanList = cleanList.filter((o: any) => allowedDomaines.includes(o.domaine_id));
     }
@@ -6980,6 +7581,13 @@ app.post('/api/contractuels/ouvriers', async (req: Request, res: Response) => {
       matricule,
       domaine_id,
       serre_id,
+      serres_ids,
+      serres_noms,
+      serres_texte,
+      roulement_fixe,
+      quinzaine_ref,
+      quinzaine_montant_forfait,
+      tache_habituelle,
       mode_remuneration,
       prix_convenu,
       unite,
@@ -6994,7 +7602,7 @@ app.post('/api/contractuels/ouvriers', async (req: Request, res: Response) => {
     const modeClean = (['JOUR', 'TACHE', 'UNITE', 'HEURE'].includes(mode_remuneration) ? mode_remuneration : 'JOUR') as any;
     const prix = Number(prix_convenu);
 
-    if (!nomClean) {
+    if (!nomClean && !nomCompletClean) {
       return res.status(400).json({ success: false, error: 'Le nom de l\'ouvrier est obligatoire.' });
     }
     if (isNaN(prix) || prix < 0) {
@@ -7007,44 +7615,82 @@ app.post('/api/contractuels/ouvriers', async (req: Request, res: Response) => {
     const id = `co_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const finalMatricule = matricule ? String(matricule).trim().toUpperCase() : `C-${Math.floor(100 + Math.random() * 900)}`;
 
+    const normalizedSerresIds: string[] = Array.isArray(serres_ids) && serres_ids.length > 0
+      ? serres_ids.map((s: any) => String(s))
+      : serre_id
+      ? [String(serre_id).trim()]
+      : [];
+    const normalizedSerresNoms: string[] = Array.isArray(serres_noms)
+      ? serres_noms.map((s: any) => String(s))
+      : [];
+    const encodedNotes = encodeOuvrierNotesWithMeta(notes, {
+      serres_ids: normalizedSerresIds,
+      serres_noms: normalizedSerresNoms,
+      serres_texte: serres_texte ?? null,
+      roulement_fixe: Boolean(roulement_fixe),
+      quinzaine_ref: quinzaine_ref ?? null,
+      quinzaine_montant_forfait:
+        quinzaine_montant_forfait !== undefined && quinzaine_montant_forfait !== null
+          ? Number(quinzaine_montant_forfait)
+          : null,
+      tache_habituelle: tache_habituelle ?? null,
+    });
+
     const newOuvrier = {
       id,
       company_id: companyId,
-      nom: nomClean,
+      nom: nomClean || nomCompletClean.toUpperCase(),
       prenom: prenomClean,
       nom_complet: nomCompletClean,
       matricule: finalMatricule,
       domaine_id: domaineIdClean,
-      serre_id: serre_id ? String(serre_id).trim() : null,
+      serre_id: normalizedSerresIds[0] || (serre_id ? String(serre_id).trim() : null),
+      serres_ids: normalizedSerresIds,
+      serres_noms: normalizedSerresNoms,
+      serres_texte: serres_texte ?? (normalizedSerresNoms.join(', ') || null),
+      roulement_fixe: Boolean(roulement_fixe),
+      quinzaine_ref: quinzaine_ref ?? null,
+      quinzaine_montant_forfait:
+        quinzaine_montant_forfait !== undefined && quinzaine_montant_forfait !== null
+          ? Number(quinzaine_montant_forfait)
+          : null,
+      tache_habituelle: tache_habituelle ?? null,
       mode_remuneration: modeClean,
       prix_convenu: Math.round(prix * 100) / 100,
       unite: unite ? String(unite).trim().toUpperCase() : modeClean,
       actif: true,
       telephone: telephone ? String(telephone).trim() : undefined,
-      notes: notes ? String(notes).trim() : undefined,
+      notes: encodedNotes,
       created_at: now,
       updated_at: now,
     };
 
-    const { data, error } = await actionClient
-      .from('contractuels_ouvriers')
-      .insert(newOuvrier)
-      .select()
-      .maybeSingle();
+    const { data, error } = await safeContractuelWrite(
+      actionClient,
+      'contractuels_ouvriers',
+      'insert',
+      newOuvrier,
+      CONTRACTUEL_OUVRIER_SQL_COLS
+    );
 
     if (error) {
       throw new Error('Erreur insertion PostgreSQL contractuels_ouvriers: ' + error.message);
     }
 
+    const hydratedResult = hydrateContractuelOuvrier({
+      ...(data || {}),
+      ...newOuvrier,
+    });
+
     // Persistance locale miroir
     const db = readDB();
     if (!db.contractuels_ouvriers) db.contractuels_ouvriers = [];
     if (!db.contractuels_ouvriers.some((o: any) => o.id === newOuvrier.id)) {
-      db.contractuels_ouvriers.push(data || newOuvrier);
+      db.contractuels_ouvriers.push(hydratedResult);
       writeDB(db);
     }
 
-    return res.json({ success: true, ouvrier: data || newOuvrier });
+    return res.json({ success: true, ouvrier: hydratedResult });
   } catch (err: any) {
     console.error('Erreur POST /api/contractuels/ouvriers:', err);
     return res.status(500).json({ success: false, error: err.message });
@@ -7067,6 +7713,13 @@ app.put('/api/contractuels/ouvriers/:id', async (req: Request, res: Response) =>
       matricule,
       domaine_id,
       serre_id,
+      serres_ids,
+      serres_noms,
+      serres_texte,
+      roulement_fixe,
+      quinzaine_ref,
+      quinzaine_montant_forfait,
+      tache_habituelle,
       mode_remuneration,
       prix_convenu,
       unite,
@@ -7079,6 +7732,22 @@ app.put('/api/contractuels/ouvriers/:id', async (req: Request, res: Response) =>
     const actionClient = supabaseAdmin || auth.supabaseClient;
     const now = new Date().toISOString();
 
+    const { data: existingRow } = await actionClient
+      .from('contractuels_ouvriers')
+      .select('*')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .maybeSingle();
+
+    const db = readDB();
+    const localExisting = (db.contractuels_ouvriers || []).find(
+      (o: any) => o.id === id && o.company_id === companyId
+    );
+    const mergedExisting = hydrateContractuelOuvrier({
+      ...(localExisting || {}),
+      ...(existingRow || {}),
+    });
+
     const updatePayload: any = { updated_at: now };
     if (nom !== undefined) updatePayload.nom = String(nom).trim().toUpperCase();
     if (prenom !== undefined) updatePayload.prenom = String(prenom).trim();
@@ -7086,37 +7755,95 @@ app.put('/api/contractuels/ouvriers/:id', async (req: Request, res: Response) =>
     else if (nom !== undefined && prenom !== undefined) updatePayload.nom_complet = `${updatePayload.nom} ${updatePayload.prenom}`.trim();
     if (matricule !== undefined) updatePayload.matricule = String(matricule).trim().toUpperCase();
     if (domaine_id !== undefined) updatePayload.domaine_id = String(domaine_id).trim();
-    if (serre_id !== undefined) updatePayload.serre_id = serre_id ? String(serre_id).trim() : null;
     if (mode_remuneration !== undefined) updatePayload.mode_remuneration = mode_remuneration;
     if (prix_convenu !== undefined) updatePayload.prix_convenu = Math.round(Number(prix_convenu) * 100) / 100;
     if (unite !== undefined) updatePayload.unite = String(unite).trim().toUpperCase();
     if (actif !== undefined) updatePayload.actif = Boolean(actif);
     if (telephone !== undefined) updatePayload.telephone = telephone ? String(telephone).trim() : null;
-    if (notes !== undefined) updatePayload.notes = notes ? String(notes).trim() : null;
 
-    const { data, error } = await actionClient
-      .from('contractuels_ouvriers')
-      .update(updatePayload)
-      .eq('id', id)
-      .eq('company_id', companyId)
-      .select()
-      .maybeSingle();
+    const nextSerresIds: string[] = Array.isArray(serres_ids)
+      ? serres_ids.map((s: any) => String(s))
+      : serre_id !== undefined
+      ? serre_id
+        ? [String(serre_id).trim()]
+        : []
+      : mergedExisting.serres_ids || [];
+
+    const nextSerresNoms: string[] = Array.isArray(serres_noms)
+      ? serres_noms.map((s: any) => String(s))
+      : mergedExisting.serres_noms || [];
+
+    const nextSerresTexte =
+      serres_texte !== undefined
+        ? serres_texte
+        : Array.isArray(serres_noms)
+        ? nextSerresNoms.join(', ') || null
+        : mergedExisting.serres_texte ?? null;
+
+    const nextRoulementFixe =
+      roulement_fixe !== undefined ? Boolean(roulement_fixe) : Boolean(mergedExisting.roulement_fixe);
+    const nextQuinzaineRef =
+      quinzaine_ref !== undefined ? quinzaine_ref : mergedExisting.quinzaine_ref ?? null;
+    const nextForfait =
+      quinzaine_montant_forfait !== undefined
+        ? quinzaine_montant_forfait !== null
+          ? Number(quinzaine_montant_forfait)
+          : null
+        : mergedExisting.quinzaine_montant_forfait ?? null;
+    const nextTacheHabituelle =
+      tache_habituelle !== undefined ? tache_habituelle : mergedExisting.tache_habituelle ?? null;
+
+    updatePayload.serre_id =
+      nextSerresIds[0] || (serre_id !== undefined ? (serre_id ? String(serre_id).trim() : null) : mergedExisting.serre_id || null);
+    updatePayload.serres_ids = nextSerresIds;
+    updatePayload.serres_noms = nextSerresNoms;
+    updatePayload.serres_texte = nextSerresTexte;
+    updatePayload.roulement_fixe = nextRoulementFixe;
+    updatePayload.quinzaine_ref = nextQuinzaineRef;
+    updatePayload.quinzaine_montant_forfait = nextForfait;
+    updatePayload.tache_habituelle = nextTacheHabituelle;
+
+    const baseHumanNotes = notes !== undefined ? notes : mergedExisting.notes;
+    updatePayload.notes =
+      encodeOuvrierNotesWithMeta(baseHumanNotes, {
+        serres_ids: nextSerresIds,
+        serres_noms: nextSerresNoms,
+        serres_texte: nextSerresTexte,
+        roulement_fixe: nextRoulementFixe,
+        quinzaine_ref: nextQuinzaineRef,
+        quinzaine_montant_forfait: nextForfait,
+        tache_habituelle: nextTacheHabituelle,
+      }) ?? null;
+
+    const { data, error } = await safeContractuelWrite(
+      actionClient,
+      'contractuels_ouvriers',
+      'update',
+      updatePayload,
+      CONTRACTUEL_OUVRIER_SQL_COLS,
+      { id, company_id: companyId }
+    );
 
     if (error) {
       throw new Error('Erreur mise à jour PostgreSQL contractuels_ouvriers: ' + error.message);
     }
 
+    const hydratedResult = hydrateContractuelOuvrier({
+      ...mergedExisting,
+      ...(data || {}),
+      ...updatePayload,
+    });
+
     // Mise à jour locale
-    const db = readDB();
     if (db.contractuels_ouvriers) {
       const idx = db.contractuels_ouvriers.findIndex((o: any) => o.id === id && o.company_id === companyId);
       if (idx >= 0) {
-        db.contractuels_ouvriers[idx] = { ...db.contractuels_ouvriers[idx], ...updatePayload };
+        db.contractuels_ouvriers[idx] = hydratedResult;
         writeDB(db);
       }
     }
 
-    return res.json({ success: true, ouvrier: data || updatePayload });
+    return res.json({ success: true, ouvrier: hydratedResult });
   } catch (err: any) {
     console.error('Erreur PUT /api/contractuels/ouvriers/:id:', err);
     return res.status(500).json({ success: false, error: err.message });
@@ -7178,7 +7905,7 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
     // Récupérer la liste des serres réelles de la société pour associer par nom/code/domaine
     const { data: realSerres } = await actionClient
       .from('serres')
-      .select('id, nom, code, domaine_id')
+      .select('id, nom, code, domaine_id, actif')
       .eq('company_id', companyId);
 
     const serresPool = (realSerres && realSerres.length > 0)
@@ -7192,7 +7919,8 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
       .eq('company_id', companyId);
 
     const db = readDB();
-    const existingList = existingOuvriers || (db.contractuels_ouvriers || []).filter((o: any) => o.company_id === companyId);
+    if (!db.contractuels_ouvriers) db.contractuels_ouvriers = [];
+    const existingList = existingOuvriers || db.contractuels_ouvriers.filter((o: any) => o.company_id === companyId);
 
     let createdCount = 0;
     let updatedCount = 0;
@@ -7201,50 +7929,89 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
 
     const normalizeDomaineId = (rawDom?: string): string => {
       const val = String(rawDom || '').trim().toUpperCase();
-      if (val === 'DOM_D2' || val === 'D2' || val === '2' || val.includes('D2')) return 'dom_d2';
-      if (val === 'DOM_D3' || val === 'D3' || val === '3' || val.includes('D3')) return 'dom_d3';
-      if (val === 'DOM_D5' || val === 'D5' || val === '5' || val.includes('D5')) return 'dom_d5';
+      if (val === 'DOM_D1' || val === 'D1' || val === '1' || /\bD0*1\b/.test(val)) return 'dom_d1';
+      if (val === 'DOM_D2' || val === 'D2' || val === '2' || /\bD0*2\b/.test(val)) return 'dom_d2';
+      if (val === 'DOM_D3' || val === 'D3' || val === '3' || /\bD0*3\b/.test(val)) return 'dom_d3';
+      if (val === 'DOM_D4' || val === 'D4' || val === '4' || /\bD0*4\b/.test(val)) return 'dom_d4';
+      if (val === 'DOM_D5' || val === 'D5' || val === '5' || /\bD0*5\b/.test(val)) return 'dom_d5';
       return val && val.startsWith('DOM_') ? val.toLowerCase() : 'dom_d2';
     };
 
-    const resolveSerreId = (serreText: string, targetDomaineId: string): string | null => {
-      if (!serreText) return null;
+    const resolveSerresStrictInDomain = (
+      serreText: string,
+      targetDomaineId: string,
+      explicitIds?: string[]
+    ): { ids: string[]; noms: string[] } => {
+      const domainPool = (serresPool || []).filter(
+        (s: any) =>
+          s.actif !== false &&
+          (s.domaine_id === targetDomaineId || (!s.domaine_id && targetDomaineId === 'dom_d2'))
+      );
+
+      if (Array.isArray(explicitIds) && explicitIds.length > 0) {
+        const matched = domainPool.filter((s: any) => explicitIds.includes(s.id));
+        if (matched.length > 0) {
+          return { ids: matched.map((s: any) => s.id), noms: matched.map((s: any) => s.nom) };
+        }
+      }
+
+      if (!serreText) return { ids: [], noms: [] };
+      const upperAll = serreText.trim().toUpperCase();
+      if (upperAll === 'TOUTES LES SERRES' || upperAll === 'TOUTES SERRES' || upperAll === 'TOUTES') {
+        return { ids: domainPool.map((s: any) => s.id), noms: domainPool.map((s: any) => s.nom) };
+      }
+
       const tokens = serreText
-        .split(/[,;/+&]+/)
+        .split(/[,;/+&|]+/)
         .map((t) => t.trim())
         .filter(Boolean);
 
+      const ids: string[] = [];
+      const noms: string[] = [];
+      const seen = new Set<string>();
+
       for (const token of tokens) {
         const tLower = token.toLowerCase();
-        const tNumMatch = tLower.match(/\d+/);
-        const tNum = tNumMatch ? String(parseInt(tNumMatch[0], 10)) : null;
+        const tNumMatch = tLower.match(/(?:d\d+[-_\s]*)?(?:serre|s)?[_\s-]*0*(\d+)$/) || tLower.match(/(\d+)/);
+        const tNum = tNumMatch ? String(parseInt(tNumMatch[1], 10)) : null;
 
-        const matchFn = (s: any) => {
+        const matchInDom = domainPool.find((s: any) => {
           const sNom = String(s.nom || '').toLowerCase().trim();
           const sCode = String(s.code || '').toLowerCase().trim();
-          if (sNom === tLower || sCode === tLower) return true;
+          if (sNom === tLower || sCode === tLower || s.id.toLowerCase() === tLower) return true;
           if (tNum) {
-            if (sCode === `s${tNum}` || sCode === `d5-s${tNum}` || sNom === `serre ${tNum}`) return true;
+            const sCodeMatch = sCode.match(/(?:s|serre)[_\s-]*0*(\d+)$/);
+            const sNomMatch = sNom.match(/(?:s|serre)[_\s-]*0*(\d+)$/);
+            const sNum = sCodeMatch?.[1] ? String(parseInt(sCodeMatch[1], 10)) : sNomMatch?.[1] ? String(parseInt(sNomMatch[1], 10)) : null;
+            return sNum === tNum;
           }
           return false;
-        };
+        });
 
-        // Préférer la serre du domaine cible en premier
-        const inDomain = serresPool.find((s: any) => s.domaine_id === targetDomaineId && matchFn(s));
-        if (inDomain) return inDomain.id;
-
-        const anyDomain = serresPool.find(matchFn);
-        if (anyDomain) return anyDomain.id;
+        if (matchInDom && !seen.has(matchInDom.id)) {
+          seen.add(matchInDom.id);
+          ids.push(matchInDom.id);
+          noms.push(matchInDom.nom);
+        }
       }
-      return null;
+
+      return { ids, noms };
     };
 
     for (let i = 0; i < ouvriers.length; i++) {
       const item = ouvriers[i];
-      const nomClean = String(item.nom || '').trim().toUpperCase();
-      const prenomClean = String(item.prenom || '').trim();
-      const nomCompletClean = item.nom_complet
-        ? String(item.nom_complet).trim().toUpperCase()
+      let nomClean = String(item.nom || '').trim().toUpperCase();
+      let prenomClean = String(item.prenom || '').trim();
+      const rawFull = String(item.nom_complet || '').trim();
+
+      if (!nomClean && rawFull) {
+        const parts = rawFull.replace(/\s+/g, ' ').split(' ').filter(Boolean);
+        nomClean = (parts[0] || '').toUpperCase();
+        prenomClean = parts.slice(1).join(' ');
+      }
+
+      const nomCompletClean = rawFull
+        ? rawFull.toUpperCase()
         : (prenomClean ? `${nomClean} ${prenomClean}`.toUpperCase() : nomClean);
 
       if (!nomClean && !nomCompletClean) {
@@ -7252,7 +8019,7 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
         continue;
       }
 
-      const prixRaw = Number(item.prix_convenu ?? item.prix ?? item.montant);
+      const prixRaw = Number(item.prix_convenu ?? item.prix ?? item.montant ?? item.paiement);
       if (isNaN(prixRaw) || prixRaw < 0) {
         skippedCount++;
         continue;
@@ -7260,17 +8027,49 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
 
       const prix = Math.round(prixRaw * 100) / 100;
       const resolvedDomaineId = normalizeDomaineId(item.domaine_id || item.domaine);
-      const rawSerreText = String(item.serre_nom || item.serre || '').trim();
-      const foundSerreId = resolveSerreId(rawSerreText, resolvedDomaineId);
+      const rawSerreText = String(item.serres_texte || item.serre_nom || item.serre || '').trim();
+      const resolvedSerres = resolveSerresStrictInDomain(
+        rawSerreText,
+        resolvedDomaineId,
+        Array.isArray(item.serres_ids) ? item.serres_ids : undefined
+      );
+      const foundSerreId = resolvedSerres.ids[0] || null;
+      const finalSerreNoms =
+        resolvedSerres.noms.length > 0
+          ? resolvedSerres.noms
+          : Array.isArray(item.serres_noms)
+          ? item.serres_noms
+          : [];
+      const finalSerreTexte =
+        finalSerreNoms.length > 0 ? finalSerreNoms.join(', ') : rawSerreText || null;
 
-      // Construction propre des notes (Serres + Tâches)
-      let resolvedNotes: string | undefined = item.notes ? String(item.notes).trim() : undefined;
-      if (!resolvedNotes && (rawSerreText || item.taches)) {
-        const parts: string[] = [];
-        if (rawSerreText) parts.push(`Serres: ${rawSerreText}`);
-        if (item.taches) parts.push(`Tâches: ${String(item.taches).trim()}`);
-        resolvedNotes = parts.length > 0 ? parts.join(' | ') : undefined;
-      }
+      const isRoulementFixe =
+        item.roulement_fixe !== undefined
+          ? Boolean(item.roulement_fixe)
+          : String(item.taches || item.tache_habituelle || '').toUpperCase().includes('ROULEMENT') ||
+            resolvedSerres.ids.length > 0;
+      const tacheHabituelle =
+        item.tache_habituelle || item.taches || (isRoulementFixe ? 'Roulement' : undefined);
+
+      // Construction propre des notes avec balise CTRL_META pour persistance multi-serres & roulement dans Supabase
+      const humanParts: string[] = [];
+      if (finalSerreTexte) humanParts.push(`Serres: ${finalSerreTexte}`);
+      if (tacheHabituelle) humanParts.push(`Tâche: ${tacheHabituelle}`);
+      const resolvedNotes = encodeOuvrierNotesWithMeta(
+        item.notes ? String(item.notes).trim() : humanParts.join(' | '),
+        {
+          serres_ids: resolvedSerres.ids,
+          serres_noms: finalSerreNoms,
+          serres_texte: finalSerreTexte,
+          roulement_fixe: isRoulementFixe,
+          quinzaine_ref: item.quinzaine_ref ?? null,
+          quinzaine_montant_forfait:
+            item.quinzaine_montant_forfait !== undefined && item.quinzaine_montant_forfait !== null
+              ? Number(item.quinzaine_montant_forfait)
+              : null,
+          tache_habituelle: tacheHabituelle ?? null,
+        }
+      );
 
       // Recherche du doublon par matricule, nom_complet, ou (nom + prenom)
       const existing = existingList.find((o: any) => {
@@ -7292,7 +8091,6 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
           skippedCount++;
           continue;
         }
-        // Mise à jour
         const updatedRecord = {
           ...existing,
           nom: nomClean || existing.nom,
@@ -7301,30 +8099,41 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
           domaine_id: item.domaine_id || item.domaine ? resolvedDomaineId : existing.domaine_id,
           prix_convenu: prix,
           serre_id: foundSerreId || existing.serre_id,
+          serres_ids: resolvedSerres.ids.length > 0 ? resolvedSerres.ids : existing.serres_ids,
+          serres_noms: finalSerreNoms.length > 0 ? finalSerreNoms : existing.serres_noms,
+          serres_texte: finalSerreTexte ?? existing.serres_texte,
+          roulement_fixe: isRoulementFixe,
+          quinzaine_ref: item.quinzaine_ref ?? existing.quinzaine_ref ?? null,
+          tache_habituelle: tacheHabituelle ?? existing.tache_habituelle ?? null,
           notes: resolvedNotes !== undefined ? resolvedNotes : existing.notes,
           actif: true,
           updated_at: now,
         };
 
-        const { error: updateErr } = await actionClient
-          .from('contractuels_ouvriers')
-          .update(updatedRecord)
-          .eq('id', existing.id)
-          .eq('company_id', companyId);
+        const { error: updateErr } = await safeContractuelWrite(
+          actionClient,
+          'contractuels_ouvriers',
+          'update',
+          updatedRecord,
+          CONTRACTUEL_OUVRIER_SQL_COLS,
+          { id: existing.id, company_id: companyId }
+        );
 
         if (updateErr) {
-          console.warn('Supabase contractuels_ouvriers import update warning:', updateErr.message);
+          if (isSupabaseConfiguredServer) {
+            throw new Error(`Erreur mise à jour ouvrier contractuel PostgreSQL: ${updateErr.message}`);
+          }
+          console.warn('Local contractuels_ouvriers import update warning:', updateErr.message);
         }
 
-        if (!db.contractuels_ouvriers) db.contractuels_ouvriers = [];
+        const hydratedUpd = hydrateContractuelOuvrier(updatedRecord);
         const localIdx = db.contractuels_ouvriers.findIndex((o: any) => o.id === existing.id);
-        if (localIdx >= 0) db.contractuels_ouvriers[localIdx] = updatedRecord;
-        else db.contractuels_ouvriers.push(updatedRecord);
+        if (localIdx >= 0) db.contractuels_ouvriers[localIdx] = hydratedUpd;
+        else db.contractuels_ouvriers.push(hydratedUpd);
 
-        importedList.push(updatedRecord);
+        importedList.push(hydratedUpd);
         updatedCount++;
       } else {
-        // Création
         const id = `co_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`;
         const finalMatricule = item.matricule ? String(item.matricule).trim().toUpperCase() : `C-${String(existingList.length + createdCount + 1).padStart(3, '0')}`;
 
@@ -7337,6 +8146,12 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
           matricule: finalMatricule,
           domaine_id: resolvedDomaineId,
           serre_id: foundSerreId,
+          serres_ids: resolvedSerres.ids,
+          serres_noms: finalSerreNoms,
+          serres_texte: finalSerreTexte,
+          roulement_fixe: isRoulementFixe,
+          quinzaine_ref: item.quinzaine_ref ?? null,
+          tache_habituelle: tacheHabituelle ?? null,
           mode_remuneration: item.mode_remuneration || 'JOUR',
           prix_convenu: prix,
           unite: item.unite || 'JOUR',
@@ -7346,15 +8161,23 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
           updated_at: now,
         };
 
-        const { error: insertErr } = await actionClient.from('contractuels_ouvriers').insert(newRecord);
+        const { error: insertErr } = await safeContractuelWrite(
+          actionClient,
+          'contractuels_ouvriers',
+          'insert',
+          newRecord,
+          CONTRACTUEL_OUVRIER_SQL_COLS
+        );
         if (insertErr) {
-          console.warn('Supabase contractuels_ouvriers import insert warning:', insertErr.message);
+          if (isSupabaseConfiguredServer) {
+            throw new Error(`Erreur insertion ouvrier contractuel PostgreSQL: ${insertErr.message}`);
+          }
+          console.warn('Local contractuels_ouvriers import insert warning:', insertErr.message);
         }
 
-        if (!db.contractuels_ouvriers) db.contractuels_ouvriers = [];
-        db.contractuels_ouvriers.push(newRecord);
-
-        importedList.push(newRecord);
+        const hydratedNew = hydrateContractuelOuvrier(newRecord);
+        db.contractuels_ouvriers.push(hydratedNew);
+        importedList.push(hydratedNew);
         createdCount++;
       }
     }
@@ -7375,9 +8198,15 @@ app.post('/api/contractuels/ouvriers/import', async (req: Request, res: Response
   }
 });
 
-// 5. GET /api/contractuels/pointages : Liste des pointages journaliers avec leurs activités
+// 5. GET /api/contractuels/pointages : Liste des pointages journaliers avec leurs activités (Admin, Caporal Contractuelles ou Lecteur)
 app.get('/api/contractuels/pointages', async (req: Request, res: Response) => {
-  const auth = await authenticateContractuelCaporalOrAdmin(req);
+  let auth: any = await authenticateContractuelCaporalOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
   if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }
@@ -7450,17 +8279,17 @@ app.get('/api/contractuels/pointages', async (req: Request, res: Response) => {
     }
 
     const finalPointages = pointagesData || [];
-    const finalActivites = activitesData || [];
+    const finalActivites = (activitesData || []).map((a: any) => hydrateContractuelActivite(a));
 
-    // Associer les activités à chaque pointage
+    // Associer les activités à chaque pointage et hydrater les champs V2 + remplacement Roulement
     const enrichedPointages = finalPointages.map((ptg: any) => {
       const linkedActivites = finalActivites.filter(
         (act: any) => (act.pointage_id && act.pointage_id === ptg.id) || (act.ouvrier_id === ptg.ouvrier_id && act.date === ptg.date)
       );
-      return {
+      return hydrateContractuelPointage({
         ...ptg,
         activites: linkedActivites,
-      };
+      });
     });
 
     return res.json({ success: true, pointages: enrichedPointages, activites: finalActivites });
@@ -7470,7 +8299,7 @@ app.get('/api/contractuels/pointages', async (req: Request, res: Response) => {
   }
 });
 
-// 6. POST /api/contractuels/pointages : Enregistrer un pointage et ses activités (Présence, Tâches, Serres, Tarifs)
+// 6. POST /api/contractuels/pointages : Enregistrer un pointage V2 et ses activités (Présence, Tâches, Serres, Horaires, Tarifs, Remplacement Roulement)
 app.post('/api/contractuels/pointages', async (req: Request, res: Response) => {
   const auth = await authenticateContractuelCaporalOrAdmin(req);
   if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
@@ -7486,7 +8315,26 @@ app.post('/api/contractuels/pointages', async (req: Request, res: Response) => {
       present,
       domaine_id,
       serre_id,
+      serres_ids,
+      serres_noms,
+      serres_texte,
+      taches_ids,
+      taches_noms,
+      taches_texte,
+      heure_debut,
+      heure_fin,
+      duree_heures,
+      tarif_initial,
+      montant_propose,
+      motif_modification,
+      statut_validation,
       activites,
+      est_remplacement_roulement,
+      remplacement_de_ouvrier_id,
+      remplacement_de_nom,
+      remplacement_serres_ids,
+      remplacement_serres_noms,
+      remplacement_charge_dh,
     } = req.body;
 
     if (!ouvrier_id || !date) {
@@ -7503,110 +8351,368 @@ app.post('/api/contractuels/pointages', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, error: 'Accès refusé pour ce domaine.' });
     }
 
-    const companyId = auth.user.company_id;
+    const currentUser = auth.user;
+    const companyId = currentUser.company_id;
     const actionClient = supabaseAdmin || auth.supabaseClient;
     const now = new Date().toISOString();
     const isPresent = Boolean(present);
     const dateClean = String(date).slice(0, 10);
-    const pointageId = `cp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    // Calcul du montant total
-    let montantTotalJour = isPresent ? Math.max(0, Number(req.body.montant_total_jour ?? req.body.montant ?? 0)) : 0;
+    const requestedStatut = normalizeStatutValidation(statut_validation);
+    if (requestedStatut === 'VALIDE' && auth.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Action interdite : seul l\'administrateur peut valider un pointage.',
+      });
+    }
+
+    // Vérifier l'existant pour verrouillage VALIDE et conservation historique
+    const { data: existingPtg } = await actionClient
+      .from('contractuels_pointages')
+      .select('*')
+      .eq('company_id', companyId)
+      .eq('date', dateClean)
+      .eq('ouvrier_id', ouvrier_id)
+      .maybeSingle();
+
+    if (
+      existingPtg &&
+      normalizeStatutValidation(existingPtg.statut_validation) === 'VALIDE' &&
+      auth.user.role !== 'admin'
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Action interdite : ce pointage a déjà été validé par l\'administrateur.',
+      });
+    }
+
+    // Lookup ouvrier pour tarif_initial & identité si omis
+    const { data: workerRow } = await actionClient
+      .from('contractuels_ouvriers')
+      .select('*')
+      .eq('company_id', companyId)
+      .eq('id', ouvrier_id)
+      .maybeSingle();
+    const dbMirrorInit = readDB();
+    const localWorker = (dbMirrorInit.contractuels_ouvriers || []).find(
+      (o: any) => o.id === ouvrier_id && o.company_id === companyId
+    );
+    const workerRef = workerRow || localWorker;
+
+    const finalMatricule = String(matricule || workerRef?.matricule || '');
+    const finalNomComplet = String(nom_complet || workerRef?.nom_complet || 'Ouvrier Contractuel');
+    const resolvedTarifInitial = roundAmount(
+      Number(tarif_initial ?? workerRef?.prix_convenu ?? 0)
+    );
+
+    const pointageId = existingPtg?.id || `cp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+    const computedDuree = isPresent
+      ? computeWorkDurationHours(heure_debut, heure_fin) ??
+        (duree_heures !== undefined && duree_heures !== null ? Number(duree_heures) : null)
+      : null;
+
+    // Montant proposé par le caporal (0 forcé si absent)
+    let resolvedMontantPropose = 0;
+    if (isPresent) {
+      if (montant_propose !== undefined && montant_propose !== null) {
+        resolvedMontantPropose = roundAmount(Number(montant_propose));
+      } else if (req.body.montant_total_jour !== undefined || req.body.montant !== undefined) {
+        resolvedMontantPropose = roundAmount(Number(req.body.montant_total_jour ?? req.body.montant ?? 0));
+      } else if (Array.isArray(activites) && activites.length > 0) {
+        resolvedMontantPropose = roundAmount(
+          activites.reduce((s: number, a: any) => s + (Number(a.montant_total) || (Number(a.quantite) || 1) * (Number(a.prix_unitaire) || 0)), 0)
+        );
+      } else {
+        resolvedMontantPropose = resolvedTarifInitial;
+      }
+    }
+
+    const tarifChanged = isTarifModifie(resolvedTarifInitial, resolvedMontantPropose, isPresent);
+    const resolvedMontantValide =
+      requestedStatut === 'VALIDE'
+        ? isPresent
+          ? roundAmount(Number(req.body.montant_valide ?? resolvedMontantPropose))
+          : 0
+        : null;
+    const montantTotalJour =
+      requestedStatut === 'VALIDE' && isPresent ? Number(resolvedMontantValide || 0) : 0;
+
+    // Normalisation Tâches & Serres
+    const finalTachesIds: string[] = isPresent
+      ? Array.isArray(taches_ids)
+        ? taches_ids.map((x: any) => String(x))
+        : []
+      : [];
+    const finalTachesNoms: string[] = isPresent
+      ? Array.isArray(taches_noms)
+        ? taches_noms.map((x: any) => String(x))
+        : []
+      : [];
+    const finalTachesTexte = isPresent
+      ? taches_texte || (finalTachesNoms.length > 0 ? finalTachesNoms.join(', ') : null)
+      : null;
+
+    const inputSerresIds: string[] = isPresent
+      ? Array.isArray(serres_ids) && serres_ids.length > 0
+        ? serres_ids.map((x: any) => String(x))
+        : serre_id
+        ? [String(serre_id)]
+        : []
+      : [];
+    const inputSerresNoms: string[] = isPresent
+      ? Array.isArray(serres_noms)
+        ? serres_noms.map((x: any) => String(x))
+        : []
+      : [];
+
+    const allSelectedSerresIds = new Set<string>(inputSerresIds);
+    const allSelectedSerresNoms = new Set<string>(inputSerresNoms);
+
+    // Métadonnées Remplacement Roulement
+    const isReplacement = isPresent && Boolean(est_remplacement_roulement && remplacement_de_ouvrier_id);
+    const repCharge = isReplacement
+      ? roundAmount(Number(remplacement_charge_dh ?? resolvedMontantPropose))
+      : 0;
+    const replacementMetaPayload = isReplacement
+      ? {
+          est_remplacement_roulement: true,
+          remplacement_de_ouvrier_id: String(remplacement_de_ouvrier_id),
+          remplacement_de_nom: remplacement_de_nom ? String(remplacement_de_nom) : null,
+          remplacement_serres_ids:
+            Array.isArray(remplacement_serres_ids) && remplacement_serres_ids.length > 0
+              ? remplacement_serres_ids.map(String)
+              : inputSerresIds,
+          remplacement_serres_noms:
+            Array.isArray(remplacement_serres_noms) && remplacement_serres_noms.length > 0
+              ? remplacement_serres_noms.map(String)
+              : inputSerresNoms,
+          remplacement_charge_dh: repCharge,
+        }
+      : { est_remplacement_roulement: false };
+
+    const encodedMotifModification = encodeReplacementMetaInText(
+      isPresent ? motif_modification || null : null,
+      replacementMetaPayload
+    );
+
     const formattedActivites: any[] = [];
-    const allSelectedSerresIds = new Set<string>();
-    const allSelectedSerresNoms = new Set<string>();
-
     if (isPresent && Array.isArray(activites) && activites.length > 0) {
-      let actSum = 0;
-      for (const act of activites) {
+      const rawTotals = activites.map((act: any) => {
         const qte = Number(act.quantite) || 1;
         const prix = Number(act.prix_unitaire) || 0;
-        const mTotal = Math.round(qte * prix * 100) / 100;
-        actSum += mTotal;
+        return roundAmount(act.montant_total ?? qte * prix);
+      });
+      const rawSum = rawTotals.reduce((s, v) => s + v, 0);
 
-        // Normalisation multi-serres
-        const sIds: string[] = Array.isArray(act.serres_ids) && act.serres_ids.length > 0
-          ? act.serres_ids
-          : (act.serre_id ? [String(act.serre_id)] : []);
-        const sNoms: string[] = Array.isArray(act.serres_noms) && act.serres_noms.length > 0
-          ? act.serres_noms
-          : (act.serre_nom ? [String(act.serre_nom)] : []);
-        const sTexte: string = act.serres_texte || (sNoms.length > 0 ? sNoms.join(', ') : (act.serre_nom || 'Non affectée'));
+      activites.forEach((act: any, idx: number) => {
+        const qte = Number(act.quantite) || 1;
+        const prix = Number(act.prix_unitaire) || 0;
+        const mTotal =
+          rawSum > 0
+            ? roundAmount((rawTotals[idx] / rawSum) * resolvedMontantPropose)
+            : splitCentsServer(resolvedMontantPropose, activites.length)[idx] ?? 0;
+
+        const sIds: string[] =
+          Array.isArray(act.serres_ids) && act.serres_ids.length > 0
+            ? act.serres_ids
+            : act.serre_id
+            ? [String(act.serre_id)]
+            : inputSerresIds;
+        const sNoms: string[] =
+          Array.isArray(act.serres_noms) && act.serres_noms.length > 0
+            ? act.serres_noms
+            : act.serre_nom
+            ? [String(act.serre_nom)]
+            : inputSerresNoms;
+        const sTexte: string =
+          act.serres_texte || (sNoms.length > 0 ? sNoms.join(', ') : act.serre_nom || 'Non affectée');
 
         sIds.forEach((id) => allSelectedSerresIds.add(id));
         sNoms.forEach((nom) => allSelectedSerresNoms.add(nom));
 
-        const actId = act.id || `ca_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const actId = act.id || `ca_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`;
         formattedActivites.push({
           id: actId,
           pointage_id: pointageId,
           company_id: companyId,
           ouvrier_id,
-          nom_complet: nom_complet || 'Ouvrier Contractuel',
-          matricule: String(matricule || ''),
+          nom_complet: finalNomComplet,
+          matricule: finalMatricule,
           date: dateClean,
           contrat_id: act.contrat_id ? String(act.contrat_id) : null,
           contrat_nom: act.contrat_nom ? String(act.contrat_nom) : null,
-          tache_id: String(act.tache_id || 'tch_contractuel'),
-          tache_nom: String(act.tache_nom || 'Tâche contractuelle').trim(), // Saisie libre
-          domaine_id: String(act.domaine_id || domaine_id || 'dom_d2'),
-          serre_id: sIds[0] || String(act.serre_id || serre_id || 'serre_1'),
+          tache_id: String(act.tache_id || finalTachesIds[0] || 'tch_contractuel'),
+          tache_nom: String(act.tache_nom || finalTachesNoms[0] || 'Tâche contractuelle').trim(),
+          domaine_id: String(act.domaine_id || targetDomaineId),
+          serre_id: sIds[0] || String(act.serre_id || serre_id || 'non_affectee'),
           serre_nom: sTexte,
           serres_ids: sIds,
           serres_noms: sNoms,
           serres_texte: sTexte,
-          mode_remuneration: act.mode_remuneration || 'JOUR',
+          heure_debut: isPresent && heure_debut ? String(heure_debut) : null,
+          heure_fin: isPresent && heure_fin ? String(heure_fin) : null,
+          duree_heures: computedDuree,
+          tarif_initial: resolvedTarifInitial,
+          montant_propose: mTotal,
+          montant_valide: requestedStatut === 'VALIDE' ? mTotal : null,
+          statut_validation: requestedStatut,
+          mode_remuneration: act.mode_remuneration || workerRef?.mode_remuneration || 'JOUR',
           quantite: qte,
           unite: String(act.unite || 'JOUR').toUpperCase(),
-          prix_unitaire: prix, // Tarif historique figé au pointage
+          prix_unitaire: prix || mTotal,
           montant_total: mTotal,
-          observation: act.observation ? String(act.observation).trim() : null,
+          observation:
+            idx === 0
+              ? encodeReplacementMetaInText(act.observation || null, replacementMetaPayload)
+              : act.observation
+              ? String(act.observation).trim()
+              : null,
+          ...(isReplacement ? replacementMetaPayload : {}),
+          created_by_id: currentUser.id,
+          created_by_nom: currentUser.nom,
+          created_at: now,
+          updated_at: now,
+        });
+      });
+    } else if (isPresent) {
+      // Générer automatiquement 1 activité par tâche sélectionnée sans jamais multiplier montant_propose
+      const taskCount = Math.max(1, finalTachesIds.length, finalTachesNoms.length);
+      const taskShares = splitCentsServer(resolvedMontantPropose, taskCount);
+      const sTexte = serres_texte || inputSerresNoms.join(', ') || 'Non affectée';
+
+      for (let i = 0; i < taskCount; i++) {
+        const share = taskShares[i] ?? 0;
+        const tId = finalTachesIds[i] || (isReplacement ? 'tch_roulement' : 'tch_contractuel');
+        const tNom = finalTachesNoms[i] || (isReplacement ? 'ROULEMENT' : finalTachesTexte || 'Prestation contractuelle');
+        const actId = `ca_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`;
+        formattedActivites.push({
+          id: actId,
+          pointage_id: pointageId,
+          company_id: companyId,
+          ouvrier_id,
+          nom_complet: finalNomComplet,
+          matricule: finalMatricule,
+          date: dateClean,
+          contrat_id: null,
+          contrat_nom: null,
+          tache_id: tId,
+          tache_nom: tNom,
+          domaine_id: targetDomaineId,
+          serre_id: inputSerresIds[0] || (serre_id ? String(serre_id) : 'non_affectee'),
+          serre_nom: sTexte,
+          serres_ids: inputSerresIds,
+          serres_noms: inputSerresNoms,
+          serres_texte: sTexte,
+          heure_debut: heure_debut ? String(heure_debut) : null,
+          heure_fin: heure_fin ? String(heure_fin) : null,
+          duree_heures: computedDuree,
+          tarif_initial: resolvedTarifInitial,
+          montant_propose: share,
+          montant_valide: requestedStatut === 'VALIDE' ? share : null,
+          statut_validation: requestedStatut,
+          mode_remuneration: workerRef?.mode_remuneration || 'JOUR',
+          quantite: 1,
+          unite: workerRef?.unite || 'JOUR',
+          prix_unitaire: share,
+          montant_total: share,
+          observation:
+            i === 0 ? encodeReplacementMetaInText(null, replacementMetaPayload) : null,
+          ...(isReplacement ? replacementMetaPayload : {}),
           created_by_id: auth.user.id,
           created_by_nom: auth.user.nom,
           created_at: now,
           updated_at: now,
         });
       }
-      if (req.body.montant_total_jour === undefined && req.body.montant === undefined) {
-        montantTotalJour = Math.round(actSum * 100) / 100;
-      }
     }
 
-    montantTotalJour = isPresent ? Math.max(0, Math.round(montantTotalJour * 100) / 100) : 0;
+    const aggregatedSerresIds = isPresent ? Array.from(allSelectedSerresIds) : [];
+    const aggregatedSerresNoms = isPresent ? Array.from(allSelectedSerresNoms) : [];
+    const aggregatedSerresTexte = isPresent
+      ? serres_texte || aggregatedSerresNoms.join(', ') || null
+      : null;
 
-    const aggregatedSerresIds = Array.from(allSelectedSerresIds);
-    const aggregatedSerresNoms = Array.from(allSelectedSerresNoms);
-    const aggregatedSerresTexte = aggregatedSerresNoms.join(', ') || null;
+    const prevStatut = existingPtg ? normalizeStatutValidation(existingPtg.statut_validation) : null;
+    const histAction =
+      requestedStatut === 'VALIDE'
+        ? 'VALIDATION'
+        : requestedStatut === 'SOUMIS'
+        ? 'SOUMISSION'
+        : existingPtg
+        ? 'MODIFICATION'
+        : 'CREATION';
 
-    const pointageRecord = {
+    const histEntry = buildHistoriqueEntry({
+      action: histAction,
+      auteur_id: auth.user.id,
+      auteur_nom: auth.user.nom,
+      auteur_role: auth.user.role,
+      statut_avant: prevStatut,
+      statut_apres: requestedStatut,
+      present: isPresent,
+      domaine_id: targetDomaineId,
+      taches_ids: finalTachesIds,
+      taches_noms: finalTachesNoms,
+      serres_ids: aggregatedSerresIds,
+      serres_noms: aggregatedSerresNoms,
+      heure_debut: isPresent && heure_debut ? String(heure_debut) : null,
+      heure_fin: isPresent && heure_fin ? String(heure_fin) : null,
+      duree_heures: computedDuree,
+      tarif_initial: resolvedTarifInitial,
+      montant_propose: resolvedMontantPropose,
+      montant_valide: resolvedMontantValide,
+      tarif_modifie: tarifChanged,
+      motif: isPresent ? motif_modification || null : null,
+      timestamp: now,
+    });
+
+    const nextHistorique = appendHistorique(existingPtg?.historique_validations, histEntry);
+
+    const pointageRecord: any = {
       id: pointageId,
       company_id: companyId,
       ouvrier_id,
-      matricule: String(matricule || ''),
-      nom_complet: nom_complet || 'Ouvrier Contractuel',
+      matricule: finalMatricule,
+      nom_complet: finalNomComplet,
       date: dateClean,
       present: isPresent,
-      domaine_id: String(domaine_id || 'dom_d2'),
-      serre_id: aggregatedSerresIds[0] || (serre_id ? String(serre_id) : null),
+      domaine_id: targetDomaineId,
+      serre_id: aggregatedSerresIds[0] || (isPresent && serre_id ? String(serre_id) : null),
       serres_ids: aggregatedSerresIds,
       serres_noms: aggregatedSerresNoms,
       serres_texte: aggregatedSerresTexte,
+      taches_ids: finalTachesIds,
+      taches_noms: finalTachesNoms,
+      taches_texte: finalTachesTexte,
+      heure_debut: isPresent && heure_debut ? String(heure_debut) : null,
+      heure_fin: isPresent && heure_fin ? String(heure_fin) : null,
+      duree_heures: computedDuree,
+      tarif_initial: resolvedTarifInitial,
+      montant_propose: resolvedMontantPropose,
+      montant_valide: resolvedMontantValide,
+      tarif_modifie: tarifChanged,
+      motif_modification: encodedMotifModification,
+      statut_validation: requestedStatut,
+      submitted_by_id:
+        requestedStatut === 'SOUMIS' ? auth.user.id : existingPtg?.submitted_by_id || null,
+      submitted_by_nom:
+        requestedStatut === 'SOUMIS' ? auth.user.nom : existingPtg?.submitted_by_nom || null,
+      submitted_at: requestedStatut === 'SOUMIS' ? now : existingPtg?.submitted_at || null,
+      validated_by_id: requestedStatut === 'VALIDE' ? auth.user.id : null,
+      validated_by_nom: requestedStatut === 'VALIDE' ? auth.user.nom : null,
+      validated_at: requestedStatut === 'VALIDE' ? now : null,
+      motif_refus: null,
+      historique_validations: nextHistorique,
       montant_total_jour: montantTotalJour,
-      created_by_id: auth.user.id,
-      created_by_nom: auth.user.nom,
-      created_at: now,
+      ...replacementMetaPayload,
+      created_by_id: existingPtg?.created_by_id || auth.user.id,
+      created_by_nom: existingPtg?.created_by_nom || auth.user.nom,
+      created_at: existingPtg?.created_at || now,
       updated_at: now,
     };
 
-    // Supprimer l'ancien pointage et anciennes activités de ce jour pour cet ouvrier pour éviter les doublons
-    const { error: delPErr } = await actionClient
-      .from('contractuels_pointages')
-      .delete()
-      .eq('company_id', companyId)
-      .eq('date', dateClean)
-      .eq('ouvrier_id', ouvrier_id);
-    if (delPErr) throw new Error('Erreur nettoyage pointage contractuel: ' + delPErr.message);
-
+    // Supprimer l'ancien pointage et anciennes activités de ce jour pour cet ouvrier
     const { error: delAErr } = await actionClient
       .from('contractuels_activites')
       .delete()
@@ -7615,19 +8721,39 @@ app.post('/api/contractuels/pointages', async (req: Request, res: Response) => {
       .eq('ouvrier_id', ouvrier_id);
     if (delAErr) throw new Error('Erreur nettoyage activités contractuelles: ' + delAErr.message);
 
-    // Insérer le nouveau pointage
-    const { error: insPErr } = await actionClient
+    const { error: delPErr } = await actionClient
       .from('contractuels_pointages')
-      .insert(pointageRecord);
+      .delete()
+      .eq('company_id', companyId)
+      .eq('date', dateClean)
+      .eq('ouvrier_id', ouvrier_id);
+    if (delPErr) throw new Error('Erreur nettoyage pointage contractuel: ' + delPErr.message);
+
+    // Insérer le nouveau pointage (colonnes SQL sûres + balise REPL_META)
+    const { error: insPErr } = await safeContractuelWrite(
+      actionClient,
+      'contractuels_pointages',
+      'insert',
+      pointageRecord,
+      CONTRACTUEL_POINTAGE_SQL_COLS
+    );
     if (insPErr) throw new Error('Erreur insertion pointage contractuel: ' + insPErr.message);
 
     // Insérer les activités si présent
     if (formattedActivites.length > 0) {
-      const { error: insAErr } = await actionClient
-        .from('contractuels_activites')
-        .insert(formattedActivites);
+      const { error: insAErr } = await safeContractuelBatchInsert(
+        actionClient,
+        'contractuels_activites',
+        formattedActivites,
+        CONTRACTUEL_ACTIVITE_SQL_COLS
+      );
       if (insAErr) throw new Error('Erreur insertion activités contractuelles: ' + insAErr.message);
     }
+
+    const hydratedPointage = hydrateContractuelPointage({
+      ...pointageRecord,
+      activites: formattedActivites.map((a) => hydrateContractuelActivite(a)),
+    });
 
     // Persistance locale miroir
     const db = readDB();
@@ -7641,26 +8767,249 @@ app.post('/api/contractuels/pointages', async (req: Request, res: Response) => {
       (a: any) => !(a.company_id === companyId && a.date === dateClean && a.ouvrier_id === ouvrier_id)
     );
 
-    if (!db.contractuels_pointages.some((p: any) => p.id === pointageRecord.id)) {
-      db.contractuels_pointages.push(pointageRecord);
-    }
-    for (const a of formattedActivites) {
-      if (!db.contractuels_activites.some((x: any) => x.id === a.id)) {
-        db.contractuels_activites.push(a);
-      }
+    db.contractuels_pointages.push(hydratedPointage);
+    for (const a of hydratedPointage.activites || []) {
+      db.contractuels_activites.push(a);
     }
     writeDB(db);
 
     return res.json({
       success: true,
-      pointage: {
-        ...pointageRecord,
-        activites: formattedActivites,
-      },
-      message: `Pointage enregistré (${isPresent ? 'Présent' : 'Absent'}, ${montantTotalJour} DH).`,
+      pointage: hydratedPointage,
+      message: `Pointage enregistré (${isPresent ? 'Présent' : 'Absent'}, ${requestedStatut}, proposé ${resolvedMontantPropose} DH).`,
     });
   } catch (err: any) {
     console.error('Erreur POST /api/contractuels/pointages:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 6b. POST /api/contractuels/pointages/:id/validate : Valider ou Refuser un pointage (ADMIN UNIQUEMENT)
+async function executePointageValidation(
+  actionClient: any,
+  companyId: string,
+  adminUser: { id: string; nom: string; role: string },
+  pointageId: string,
+  payload: {
+    decision?: string;
+    statut?: string;
+    montant_valide?: number;
+    motif?: string;
+    motif_rejet?: string;
+  }
+): Promise<{ status: number; success: boolean; pointage?: any; error?: string }> {
+  const { data: existingPtg, error: readErr } = await actionClient
+    .from('contractuels_pointages')
+    .select('*')
+    .eq('id', pointageId)
+    .eq('company_id', companyId)
+    .maybeSingle();
+
+  if (readErr) {
+    return { status: 500, success: false, error: readErr.message };
+  }
+  if (!existingPtg) {
+    return { status: 404, success: false, error: 'Pointage introuvable.' };
+  }
+
+  const targetDecision = normalizeStatutValidation(payload.decision || payload.statut || 'VALIDE');
+  if (targetDecision !== 'VALIDE' && targetDecision !== 'REFUSE') {
+    return { status: 400, success: false, error: 'Décision invalide (VALIDE ou REFUSE attendu).' };
+  }
+
+  const now = new Date().toISOString();
+  const isPresent = Boolean(existingPtg.present);
+  const prevStatut = normalizeStatutValidation(existingPtg.statut_validation);
+  const motifText = payload.motif_rejet ?? payload.motif ?? null;
+
+  let nextMontantValide = 0;
+  if (targetDecision === 'VALIDE' && isPresent) {
+    if (payload.montant_valide !== undefined && payload.montant_valide !== null) {
+      nextMontantValide = roundAmount(Number(payload.montant_valide));
+    } else {
+      nextMontantValide = roundAmount(
+        Number(existingPtg.montant_propose ?? existingPtg.tarif_initial ?? existingPtg.montant_total_jour ?? 0)
+      );
+    }
+  }
+  const nextMontantTotalJour = targetDecision === 'VALIDE' && isPresent ? nextMontantValide : 0;
+
+  const histEntry = buildHistoriqueEntry({
+    action: targetDecision === 'VALIDE' ? 'VALIDATION' : 'REFUS',
+    auteur_id: adminUser.id,
+    auteur_nom: adminUser.nom,
+    auteur_role: adminUser.role,
+    statut_avant: prevStatut,
+    statut_apres: targetDecision,
+    present: isPresent,
+    domaine_id: existingPtg.domaine_id,
+    taches_ids: existingPtg.taches_ids || [],
+    taches_noms: existingPtg.taches_noms || [],
+    serres_ids: existingPtg.serres_ids || [],
+    serres_noms: existingPtg.serres_noms || [],
+    heure_debut: existingPtg.heure_debut ?? null,
+    heure_fin: existingPtg.heure_fin ?? null,
+    duree_heures: existingPtg.duree_heures ?? null,
+    tarif_initial: Number(existingPtg.tarif_initial ?? 0),
+    montant_propose: Number(existingPtg.montant_propose ?? 0),
+    montant_valide: targetDecision === 'VALIDE' ? nextMontantValide : 0,
+    tarif_modifie: Boolean(existingPtg.tarif_modifie),
+    motif: motifText,
+    timestamp: now,
+  });
+
+  const nextHistorique = appendHistorique(existingPtg.historique_validations, histEntry);
+
+  const updatePayload: any = {
+    statut_validation: targetDecision,
+    montant_valide: nextMontantValide,
+    montant_total_jour: nextMontantTotalJour,
+    validated_by_id: adminUser.id,
+    validated_by_nom: adminUser.nom,
+    validated_at: now,
+    motif_refus: targetDecision === 'REFUSE' ? motifText : null,
+    historique_validations: nextHistorique,
+    updated_at: now,
+  };
+
+  const { data: updatedRow, error: updErr } = await safeContractuelWrite(
+    actionClient,
+    'contractuels_pointages',
+    'update',
+    updatePayload,
+    CONTRACTUEL_POINTAGE_SQL_COLS,
+    { id: pointageId, company_id: companyId }
+  );
+  if (updErr) {
+    return { status: 500, success: false, error: 'Erreur validation PostgreSQL: ' + updErr.message };
+  }
+
+  // Mettre à jour les activités associées pour conserver la cohérence comptable
+  const { data: actsData } = await actionClient
+    .from('contractuels_activites')
+    .select('*')
+    .eq('pointage_id', pointageId)
+    .eq('company_id', companyId);
+
+  const linkedActs = Array.isArray(actsData) ? actsData : [];
+  const shares =
+    linkedActs.length > 0 && targetDecision === 'VALIDE' && isPresent
+      ? splitCentsServer(nextMontantValide, linkedActs.length)
+      : linkedActs.map(() => 0);
+
+  for (let i = 0; i < linkedActs.length; i++) {
+    const act = linkedActs[i];
+    const actAmount = targetDecision === 'VALIDE' && isPresent ? shares[i] : Number(act.montant_total || 0);
+    await safeContractuelWrite(
+      actionClient,
+      'contractuels_activites',
+      'update',
+      {
+        statut_validation: targetDecision,
+        montant_valide: targetDecision === 'VALIDE' ? actAmount : 0,
+        montant_total: actAmount,
+        updated_at: now,
+      },
+      CONTRACTUEL_ACTIVITE_SQL_COLS,
+      { id: act.id, company_id: companyId }
+    );
+    linkedActs[i] = {
+      ...act,
+      statut_validation: targetDecision,
+      montant_valide: targetDecision === 'VALIDE' ? actAmount : 0,
+      montant_total: actAmount,
+      updated_at: now,
+    };
+  }
+
+  const hydratedResult = hydrateContractuelPointage({
+    ...existingPtg,
+    ...(updatedRow || {}),
+    ...updatePayload,
+    motif_rejet: targetDecision === 'REFUSE' ? motifText : null,
+    activites: linkedActs.map((a: any) => hydrateContractuelActivite(a)),
+  });
+
+  // Persistance locale miroir
+  const db = readDB();
+  if (!db.contractuels_pointages) db.contractuels_pointages = [];
+  const pIdx = db.contractuels_pointages.findIndex((p: any) => p.id === pointageId && p.company_id === companyId);
+  if (pIdx >= 0) db.contractuels_pointages[pIdx] = hydratedResult;
+  else db.contractuels_pointages.push(hydratedResult);
+
+  if (db.contractuels_activites && linkedActs.length > 0) {
+    linkedActs.forEach((uAct: any) => {
+      const aIdx = db.contractuels_activites!.findIndex((a: any) => a.id === uAct.id);
+      if (aIdx >= 0) db.contractuels_activites![aIdx] = uAct;
+    });
+  }
+  writeDB(db);
+
+  return { status: 200, success: true, pointage: hydratedResult };
+}
+
+app.post('/api/contractuels/pointages/:id/validate', async (req: Request, res: Response) => {
+  const auth = await authenticateAdmin(req);
+  if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const result = await executePointageValidation(
+      actionClient,
+      auth.admin.company_id,
+      { id: auth.admin.id, nom: auth.admin.nom, role: 'admin' },
+      req.params.id,
+      req.body || {}
+    );
+    if (!result.success) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    return res.json({ success: true, pointage: result.pointage });
+  } catch (err: any) {
+    console.error('Erreur POST /api/contractuels/pointages/:id/validate:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 6c. POST /api/contractuels/pointages/validate-batch : Validation/Refus en lot (ADMIN UNIQUEMENT)
+app.post('/api/contractuels/pointages/validate-batch', async (req: Request, res: Response) => {
+  const auth = await authenticateAdmin(req);
+  if (!auth.authenticated || !auth.admin || !auth.supabaseClient) {
+    return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+  }
+
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, error: 'Aucun pointage fourni pour la validation en lot.' });
+    }
+
+    const actionClient = supabaseAdmin || auth.supabaseClient;
+    const updatedPointages: any[] = [];
+    for (const item of items) {
+      if (!item?.id) continue;
+      const result = await executePointageValidation(
+        actionClient,
+        auth.admin.company_id,
+        { id: auth.admin.id, nom: auth.admin.nom, role: 'admin' },
+        String(item.id),
+        item
+      );
+      if (result.success && result.pointage) {
+        updatedPointages.push(result.pointage);
+      }
+    }
+
+    return res.json({
+      success: true,
+      pointages: updatedPointages,
+      count: updatedPointages.length,
+      updatedCount: updatedPointages.length,
+    });
+  } catch (err: any) {
+    console.error('Erreur POST /api/contractuels/pointages/validate-batch:', err);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -7676,6 +9025,24 @@ app.delete('/api/contractuels/pointages/:id', async (req: Request, res: Response
     const { id } = req.params;
     const companyId = auth.user.company_id;
     const actionClient = supabaseAdmin || auth.supabaseClient;
+
+    const { data: existingPtg } = await actionClient
+      .from('contractuels_pointages')
+      .select('id, statut_validation')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .maybeSingle();
+
+    if (
+      existingPtg &&
+      normalizeStatutValidation(existingPtg.statut_validation) === 'VALIDE' &&
+      auth.user.role !== 'admin'
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Action interdite : impossible de supprimer un pointage validé par l\'administrateur.',
+      });
+    }
 
     const { error: delAErr } = await actionClient
       .from('contractuels_activites')
@@ -7800,9 +9167,22 @@ app.post('/api/contractuels/sync', async (req: Request, res: Response) => {
 
         const dateClean = String(item.date).slice(0, 10);
         const isPresent = Boolean(item.present);
-        const montantTotal = Number(item.montant_total_jour) || 0;
+        const statut = normalizeStatutValidation(item.statut_validation);
+        if (statut === 'VALIDE' && auth.user.role !== 'admin') {
+          continue;
+        }
+        const montantTotal = statut === 'VALIDE' && isPresent ? Number(item.montant_valide ?? item.montant_total_jour ?? 0) : 0;
         const pointageId = item.id || `cp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const nowIso = new Date().toISOString();
+
+        const encodedMotif = encodeReplacementMetaInText(item.motif_modification || null, {
+          est_remplacement_roulement: Boolean(item.est_remplacement_roulement),
+          remplacement_de_ouvrier_id: item.remplacement_de_ouvrier_id || null,
+          remplacement_de_nom: item.remplacement_de_nom || null,
+          remplacement_serres_ids: item.remplacement_serres_ids,
+          remplacement_serres_noms: item.remplacement_serres_noms,
+          remplacement_charge_dh: item.remplacement_charge_dh,
+        });
 
         const pointagePayload = {
           id: pointageId,
@@ -7817,6 +9197,19 @@ app.post('/api/contractuels/sync', async (req: Request, res: Response) => {
           serres_ids: Array.isArray(item.serres_ids) ? item.serres_ids : undefined,
           serres_noms: Array.isArray(item.serres_noms) ? item.serres_noms : undefined,
           serres_texte: item.serres_texte ?? null,
+          taches_ids: Array.isArray(item.taches_ids) ? item.taches_ids : [],
+          taches_noms: Array.isArray(item.taches_noms) ? item.taches_noms : [],
+          taches_texte: item.taches_texte ?? null,
+          heure_debut: item.heure_debut ?? null,
+          heure_fin: item.heure_fin ?? null,
+          duree_heures: item.duree_heures ?? null,
+          tarif_initial: item.tarif_initial ?? 0,
+          montant_propose: isPresent ? Number(item.montant_propose ?? 0) : 0,
+          montant_valide: statut === 'VALIDE' ? montantTotal : null,
+          tarif_modifie: Boolean(item.tarif_modifie),
+          motif_modification: encodedMotif,
+          statut_validation: statut,
+          historique_validations: Array.isArray(item.historique_validations) ? item.historique_validations : [],
           montant_total_jour: montantTotal,
           created_by_id: item.created_by_id || auth.user.id,
           created_by_nom: item.created_by_nom || auth.user.nom,
@@ -7824,14 +9217,27 @@ app.post('/api/contractuels/sync', async (req: Request, res: Response) => {
           updated_at: item.updated_at || nowIso,
         };
 
-        const { error: pErr } = await actionClient
-          .from('contractuels_pointages')
-          .upsert(pointagePayload, { onConflict: 'id' });
+        const { error: pErr } = await safeContractuelWrite(
+          actionClient,
+          'contractuels_pointages',
+          'upsert',
+          pointagePayload,
+          CONTRACTUEL_POINTAGE_SQL_COLS
+        );
         if (pErr) throw new Error('Erreur sync pointage contractuel: ' + pErr.message);
 
+        const hydratedP = hydrateContractuelPointage({
+          ...pointagePayload,
+          est_remplacement_roulement: item.est_remplacement_roulement,
+          remplacement_de_ouvrier_id: item.remplacement_de_ouvrier_id,
+          remplacement_de_nom: item.remplacement_de_nom,
+          remplacement_serres_ids: item.remplacement_serres_ids,
+          remplacement_serres_noms: item.remplacement_serres_noms,
+          remplacement_charge_dh: item.remplacement_charge_dh,
+        });
         const pIdx = db.contractuels_pointages.findIndex((p: any) => p.id === pointageId);
-        if (pIdx >= 0) db.contractuels_pointages[pIdx] = pointagePayload;
-        else db.contractuels_pointages.push(pointagePayload);
+        if (pIdx >= 0) db.contractuels_pointages[pIdx] = hydratedP;
+        else db.contractuels_pointages.push(hydratedP);
 
         if (Array.isArray(item.activites)) {
           for (const act of item.activites) {
@@ -7878,14 +9284,19 @@ app.post('/api/contractuels/sync', async (req: Request, res: Response) => {
               updated_at: act.updated_at || nowIso,
             };
 
-            const { error: aErr } = await actionClient
-              .from('contractuels_activites')
-              .upsert(actPayload, { onConflict: 'id' });
+            const { error: aErr } = await safeContractuelWrite(
+              actionClient,
+              'contractuels_activites',
+              'upsert',
+              actPayload,
+              CONTRACTUEL_ACTIVITE_SQL_COLS
+            );
             if (aErr) throw new Error('Erreur sync activité contractuelle: ' + aErr.message);
 
+            const hydratedA = hydrateContractuelActivite(actPayload);
             const aIdx = db.contractuels_activites.findIndex((a: any) => a.id === actId);
-            if (aIdx >= 0) db.contractuels_activites[aIdx] = actPayload;
-            else db.contractuels_activites.push(actPayload);
+            if (aIdx >= 0) db.contractuels_activites[aIdx] = hydratedA;
+            else db.contractuels_activites.push(hydratedA);
           }
         }
         synced++;
@@ -7994,7 +9405,13 @@ app.post('/api/caporal-contractuel/ouvriers', async (req: Request, res: Response
 });
 
 app.get('/api/caporal-contractuel/affectations-domaines', async (req: Request, res: Response) => {
-  const auth = await authenticateCaporalContractuelOrAdmin(req);
+  let auth: any = await authenticateCaporalContractuelOrAdmin(req);
+  if (!auth.authenticated) {
+    const lecteurAuth = await authenticateActiveUser(req);
+    if (lecteurAuth.authenticated && lecteurAuth.user?.role === 'lecteur') {
+      auth = lecteurAuth;
+    }
+  }
   if (!auth.authenticated || !auth.user || !auth.supabaseClient) {
     return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
   }

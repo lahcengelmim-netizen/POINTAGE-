@@ -58,6 +58,8 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
   domaines = [],
 }) => {
   const isAdmin = currentUser.role === 'admin';
+  const isReadOnly = currentUser.role === 'lecteur';
+  const canView = isAdmin || isReadOnly;
 
   // Données
   const [produits, setProduits] = useState<StockProduitSynthese[]>([]);
@@ -99,16 +101,19 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
   };
 
   const handleOpenCreateProduit = () => {
+    if (isReadOnly) return;
     setProduitToEdit(null);
     setIsProduitModalOpen(true);
   };
 
   const handleOpenEditProduit = (prod: StockProduit) => {
+    if (isReadOnly) return;
     setProduitToEdit(prod);
     setIsProduitModalOpen(true);
   };
 
   const handleDeleteProduit = async (prod: StockProduit) => {
+    if (isReadOnly) return;
     const ok = window.confirm(`Voulez-vous vraiment supprimer le produit "${prod.nom}" (${prod.unite}) ainsi que son historique de mouvements ?`);
     if (!ok) return;
 
@@ -128,11 +133,13 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
   };
 
   const handleOpenEntree = (produitId?: string) => {
+    if (isReadOnly) return;
     setSelectedProduitForModal(produitId || null);
     setIsEntreeModalOpen(true);
   };
 
   const handleOpenSortie = (produitId?: string) => {
+    if (isReadOnly) return;
     setSelectedProduitForModal(produitId || null);
     setIsSortieModalOpen(true);
   };
@@ -221,8 +228,8 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
       });
   }, [produits, searchQuery, selectedUnite, selectedEtat, sortField, sortAsc]);
 
-  // Si l'utilisateur n'est pas admin, écran bloqué
-  if (!isAdmin) {
+  // Si l'utilisateur n'est ni admin ni lecteur, écran bloqué
+  if (!canView) {
     return (
       <div className="max-w-xl mx-auto mt-12 p-8 bg-white rounded-3xl border border-red-200 text-center shadow-lg">
         <div className="w-16 h-16 bg-red-100 text-red-600 rounded-2xl flex items-center justify-center mx-auto mb-4">
@@ -230,7 +237,7 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
         </div>
         <h2 className="text-xl font-black text-slate-900 mb-2">Accès Restreint</h2>
         <p className="text-sm text-slate-600 mb-4">
-          Le module <strong>STOCK PRO</strong> est strictement réservé à l'Administrateur de l'exploitation.
+          Le module <strong>STOCK PRO</strong> est strictement réservé à l'Administrateur et au rôle Lecteur.
         </p>
         <span className="inline-block px-3 py-1 bg-red-50 text-red-700 text-xs font-bold rounded-lg border border-red-200">
           Rôle Caporal non autorisé
@@ -253,7 +260,7 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
                 <h1 className="text-xl font-black tracking-tight flex items-center gap-2">
                   STOCK PRO
                   <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                    Officiel
+                    {isReadOnly ? 'Lecture seule' : 'Officiel'}
                   </span>
                 </h1>
                 <p className="text-xs text-slate-400">
@@ -265,53 +272,57 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
 
           {/* Boutons d'action principaux */}
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleOpenCreateProduit}
-              className="flex items-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer"
-              title="Ajouter un nouveau produit manuellement au catalogue"
-            >
-              <Plus className="w-4 h-4" />
-              <span>+ Nouveau Produit</span>
-            </button>
+            {!isReadOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleOpenCreateProduit}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer"
+                  title="Ajouter un nouveau produit manuellement au catalogue"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>+ Nouveau Produit</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => setIsImportModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer"
-              title="Importer le stock initial depuis Excel (3 colonnes)"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Import Excel</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => setIsImportModalOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer"
+                  title="Importer le stock initial depuis Excel (3 colonnes)"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Import Excel</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => handleOpenEntree()}
-              disabled={produits.length === 0}
-              className={`flex items-center gap-1.5 px-3 py-2 text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer ${
-                produits.length === 0
-                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                  : 'bg-blue-600 hover:bg-blue-500 text-white'
-              }`}
-            >
-              <PlusCircle className="w-4 h-4" />
-              <span>+ Entrée</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenEntree()}
+                  disabled={produits.length === 0}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer ${
+                    produits.length === 0
+                      ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      : 'bg-blue-600 hover:bg-blue-500 text-white'
+                  }`}
+                >
+                  <PlusCircle className="w-4 h-4" />
+                  <span>+ Entrée</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => handleOpenSortie()}
-              disabled={produits.length === 0}
-              className={`flex items-center gap-1.5 px-3 py-2 text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer ${
-                produits.length === 0
-                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                  : 'bg-amber-600 hover:bg-amber-500 text-white'
-              }`}
-            >
-              <MinusCircle className="w-4 h-4" />
-              <span>- Sortie</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenSortie()}
+                  disabled={produits.length === 0}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs font-black rounded-xl transition shadow-sm active:scale-95 cursor-pointer ${
+                    produits.length === 0
+                      ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      : 'bg-amber-600 hover:bg-amber-500 text-white'
+                  }`}
+                >
+                  <MinusCircle className="w-4 h-4" />
+                  <span>- Sortie</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -375,15 +386,17 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
             </div>
 
             {/* Réinitialiser Catalogue */}
-            <button
-              type="button"
-              onClick={() => setIsResetModalOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-2 bg-red-950/60 hover:bg-red-900 text-red-300 text-xs font-bold rounded-xl transition border border-red-800/60 active:scale-95 cursor-pointer ml-auto sm:ml-0"
-              title="Vider et réinitialiser complètement le catalogue de produits et le stock"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-red-400" />
-              <span>Réinitialiser</span>
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() => setIsResetModalOpen(true)}
+                className="flex items-center gap-1.5 px-2.5 py-2 bg-red-950/60 hover:bg-red-900 text-red-300 text-xs font-bold rounded-xl transition border border-red-800/60 active:scale-95 cursor-pointer ml-auto sm:ml-0"
+                title="Vider et réinitialiser complètement le catalogue de produits et le stock"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-red-400" />
+                <span>Réinitialiser</span>
+              </button>
+            )}
             {/* Rafraîchir */}
             <button
               type="button"
@@ -640,7 +653,7 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
                 : 'Essayez de réinitialiser la recherche ou le filtre d\'état.'}
             </p>
           </div>
-          {produits.length === 0 && (
+          {produits.length === 0 && !isReadOnly && (
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button
                 type="button"
@@ -763,40 +776,44 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
                       {/* Actions */}
                       <td className="py-3 px-4 text-center">
                         <div className="flex items-center justify-center gap-1">
-                          {isRupture ? (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEntree(p.produit.id)}
-                              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black shadow-xs transition active:scale-95 cursor-pointer"
-                              title="Réapprovisionner immédiatement"
-                            >
-                              <PlusCircle className="w-3.5 h-3.5" />
-                              <span className="hidden xl:inline">Entrée</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEntree(p.produit.id)}
-                              className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 transition cursor-pointer"
-                              title="Ajouter une Entrée (+)"
-                            >
-                              <PlusCircle className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          {!isReadOnly && (
+                            <>
+                              {isRupture ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEntree(p.produit.id)}
+                                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black shadow-xs transition active:scale-95 cursor-pointer"
+                                  title="Réapprovisionner immédiatement"
+                                >
+                                  <PlusCircle className="w-3.5 h-3.5" />
+                                  <span className="hidden xl:inline">Entrée</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEntree(p.produit.id)}
+                                  className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 transition cursor-pointer"
+                                  title="Ajouter une Entrée (+)"
+                                >
+                                  <PlusCircle className="w-3.5 h-3.5" />
+                                </button>
+                              )}
 
-                          <button
-                            type="button"
-                            disabled={isRupture}
-                            onClick={() => handleOpenSortie(p.produit.id)}
-                            className={`p-1.5 rounded-lg transition ${
-                              isRupture
-                                ? 'bg-slate-100 text-slate-300 cursor-not-allowed opacity-40'
-                                : 'bg-amber-50 hover:bg-amber-100 text-amber-700 cursor-pointer'
-                            }`}
-                            title={isRupture ? 'Sortie impossible : stock épuisé' : 'Enregistrer une Sortie (-)'}
-                          >
-                            <MinusCircle className="w-3.5 h-3.5" />
-                          </button>
+                              <button
+                                type="button"
+                                disabled={isRupture}
+                                onClick={() => handleOpenSortie(p.produit.id)}
+                                className={`p-1.5 rounded-lg transition ${
+                                  isRupture
+                                    ? 'bg-slate-100 text-slate-300 cursor-not-allowed opacity-40'
+                                    : 'bg-amber-50 hover:bg-amber-100 text-amber-700 cursor-pointer'
+                                }`}
+                                title={isRupture ? 'Sortie impossible : stock épuisé' : 'Enregistrer une Sortie (-)'}
+                              >
+                                <MinusCircle className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
 
                           <button
                             type="button"
@@ -807,26 +824,30 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
                             <History className="w-3.5 h-3.5" />
                           </button>
 
-                          {/* Modifier Produit */}
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditProduit(p.produit)}
-                            className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 transition cursor-pointer"
-                            title="Modifier ce produit (Nom, Unité, Seuil)"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          {!isReadOnly && (
+                            <>
+                              {/* Modifier Produit */}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditProduit(p.produit)}
+                                className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 transition cursor-pointer"
+                                title="Modifier ce produit (Nom, Unité, Seuil)"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
 
-                          {/* Supprimer Produit */}
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => handleDeleteProduit(p.produit)}
-                            className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 transition cursor-pointer disabled:opacity-50"
-                            title="Supprimer ce produit du catalogue"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                              {/* Supprimer Produit */}
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => handleDeleteProduit(p.produit)}
+                                className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 transition cursor-pointer disabled:opacity-50"
+                                title="Supprimer ce produit du catalogue"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -856,47 +877,51 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
       )}
 
       {/* ================= MODALES STOCK PRO ================= */}
-      <StockProImportModal
-        isOpen={isImportModalOpen}
-        onClose={() => setIsImportModalOpen(false)}
-        existingProduits={produits}
-        onImportSuccess={() => {
-          setIsImportModalOpen(false);
-          loadData();
-        }}
-      />
+      {!isReadOnly && (
+        <>
+          <StockProImportModal
+            isOpen={isImportModalOpen}
+            onClose={() => setIsImportModalOpen(false)}
+            existingProduits={produits}
+            onImportSuccess={() => {
+              setIsImportModalOpen(false);
+              loadData();
+            }}
+          />
 
-      <StockProEntreeModal
-        isOpen={isEntreeModalOpen}
-        onClose={() => {
-          setIsEntreeModalOpen(false);
-          setSelectedProduitForModal(null);
-        }}
-        produits={produits}
-        initialProduitId={selectedProduitForModal}
-        onRequestRefreshStock={loadData}
-        onEntreeSuccess={() => {
-          setIsEntreeModalOpen(false);
-          setSelectedProduitForModal(null);
-          loadData();
-        }}
-      />
+          <StockProEntreeModal
+            isOpen={isEntreeModalOpen}
+            onClose={() => {
+              setIsEntreeModalOpen(false);
+              setSelectedProduitForModal(null);
+            }}
+            produits={produits}
+            initialProduitId={selectedProduitForModal}
+            onRequestRefreshStock={loadData}
+            onEntreeSuccess={() => {
+              setIsEntreeModalOpen(false);
+              setSelectedProduitForModal(null);
+              loadData();
+            }}
+          />
 
-      <StockProSortieModal
-        isOpen={isSortieModalOpen}
-        onClose={() => {
-          setIsSortieModalOpen(false);
-          setSelectedProduitForModal(null);
-        }}
-        produits={produits}
-        initialProduitId={selectedProduitForModal}
-        onRequestRefreshStock={loadData}
-        onSortieSuccess={() => {
-          setIsSortieModalOpen(false);
-          setSelectedProduitForModal(null);
-          loadData();
-        }}
-      />
+          <StockProSortieModal
+            isOpen={isSortieModalOpen}
+            onClose={() => {
+              setIsSortieModalOpen(false);
+              setSelectedProduitForModal(null);
+            }}
+            produits={produits}
+            initialProduitId={selectedProduitForModal}
+            onRequestRefreshStock={loadData}
+            onSortieSuccess={() => {
+              setIsSortieModalOpen(false);
+              setSelectedProduitForModal(null);
+              loadData();
+            }}
+          />
+        </>
+      )}
 
       <StockProHistoriqueModal
         isOpen={isHistoriqueModalOpen}
@@ -910,32 +935,37 @@ export const StockProDashboard: React.FC<StockProDashboardProps> = ({
         onCorrectionSuccess={() => {
           loadData();
         }}
+        isReadOnly={isReadOnly}
       />
 
-      {/* Modal Création & Modification de Produit */}
-      <StockProProduitModal
-        isOpen={isProduitModalOpen}
-        onClose={() => {
-          setIsProduitModalOpen(false);
-          setProduitToEdit(null);
-        }}
-        produitToEdit={produitToEdit}
-        onSuccess={(msg) => {
-          triggerSuccessFeedback(msg);
-          loadData();
-        }}
-      />
+      {!isReadOnly && (
+        <>
+          {/* Modal Création & Modification de Produit */}
+          <StockProProduitModal
+            isOpen={isProduitModalOpen}
+            onClose={() => {
+              setIsProduitModalOpen(false);
+              setProduitToEdit(null);
+            }}
+            produitToEdit={produitToEdit}
+            onSuccess={(msg) => {
+              triggerSuccessFeedback(msg);
+              loadData();
+            }}
+          />
 
-      {/* Modal Purge & Réinitialisation sécurisée */}
-      <StockProResetModal
-        isOpen={isResetModalOpen}
-        onClose={() => setIsResetModalOpen(false)}
-        produitsCount={produits.length}
-        onSuccess={(msg) => {
-          triggerSuccessFeedback(msg);
-          loadData();
-        }}
-      />
+          {/* Modal Purge & Réinitialisation sécurisée */}
+          <StockProResetModal
+            isOpen={isResetModalOpen}
+            onClose={() => setIsResetModalOpen(false)}
+            produitsCount={produits.length}
+            onSuccess={(msg) => {
+              triggerSuccessFeedback(msg);
+              loadData();
+            }}
+          />
+        </>
+      )}
     </div>
   );
 };

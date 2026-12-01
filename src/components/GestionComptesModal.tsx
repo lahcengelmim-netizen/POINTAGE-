@@ -68,6 +68,7 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
   const [telephone, setTelephone] = useState('');
   const [role, setRole] = useState<UserRole>('caporal');
   const [error, setError] = useState<string | null>(null);
+  const [pendingDeleteUser, setPendingDeleteUser] = useState<UserAccount | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
   // Modale de réinitialisation de mot de passe
@@ -196,14 +197,19 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
         return;
       }
       await loadRemoteUsers();
-    } catch {
-      await onSaveUser({
-        id: resetModalUser.id,
-        username: resetModalUser.username,
-        nom: resetModalUser.nom,
-        role: resetModalUser.role,
-        password: newPassword.trim(),
-      });
+    } catch (err: any) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        await onSaveUser({
+          id: resetModalUser.id,
+          username: resetModalUser.username,
+          nom: resetModalUser.nom,
+          role: resetModalUser.role,
+          password: newPassword.trim(),
+        });
+      } else {
+        setError(err?.message || 'Erreur réseau lors de la réinitialisation du mot de passe.');
+        return;
+      }
     }
 
     setSuccess(`Mot de passe réinitialisé pour ${resetModalUser.nom} !`);
@@ -227,25 +233,35 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
         return;
       }
       setError(apiData.error || 'Erreur lors de la mise à jour du statut.');
-    } catch {
-      onToggleUserActif(user.id);
+    } catch (err: any) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        onToggleUserActif(user.id);
+      } else {
+        setError(err?.message || 'Erreur réseau lors de la mise à jour du statut.');
+      }
     }
   };
 
   const handleDelete = (user: UserAccount) => {
     if (isReadOnly) return;
     if (user.id === 'usr_admin') {
-      alert('Impossible de supprimer le compte administrateur principal.');
+      setError('Impossible de supprimer le compte administrateur principal.');
       return;
     }
-    if (window.confirm(`Supprimer définitivement le compte local de ${user.nom} (${user.username}) ?`)) {
-      const res = onDeleteUser(user.id);
-      if (!res.success) {
-        alert(res.error || 'Erreur lors de la suppression.');
-      } else {
-        setSuccess(`Compte "${user.username}" supprimé.`);
-        setTimeout(() => setSuccess(null), 3000);
-      }
+    setError(null);
+    setPendingDeleteUser(user);
+  };
+
+  const confirmDeleteUser = () => {
+    if (!pendingDeleteUser || isReadOnly) return;
+    const target = pendingDeleteUser;
+    setPendingDeleteUser(null);
+    const res = onDeleteUser(target.id);
+    if (!res.success) {
+      setError(res.error || 'Erreur lors de la suppression.');
+    } else {
+      setSuccess(`Compte "${target.username}" supprimé.`);
+      setTimeout(() => setSuccess(null), 3000);
     }
   };
 
@@ -302,6 +318,30 @@ export const GestionComptesModal: React.FC<GestionComptesModalProps> = ({
             <div className="p-2.5 bg-red-50 border border-red-200 text-red-900 rounded-xl font-bold flex items-center gap-1.5 animate-in fade-in">
               <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {pendingDeleteUser && (
+            <div className="p-3 bg-red-50 border-2 border-red-300 text-red-950 rounded-xl space-y-2 animate-in fade-in">
+              <p className="font-bold text-xs">
+                Confirmer la suppression du compte local de {pendingDeleteUser.nom} (@{pendingDeleteUser.username}) ?
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteUser(null)}
+                  className="flex-1 bg-white border border-slate-300 text-slate-700 py-1.5 rounded-lg font-bold text-xs cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmDeleteUser}
+                  className="flex-1 bg-red-600 text-white py-1.5 rounded-lg font-black text-xs cursor-pointer"
+                >
+                  Confirmer la suppression
+                </button>
+              </div>
             </div>
           )}
 

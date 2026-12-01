@@ -29,6 +29,7 @@ interface AbsencesViewProps {
   };
   onUpdateTask: (pointageId: string, tacheId: string | null) => void;
   selectedDate: string;
+  isReadOnly?: boolean;
 }
 
 export const AbsencesView: React.FC<AbsencesViewProps> = ({
@@ -40,6 +41,7 @@ export const AbsencesView: React.FC<AbsencesViewProps> = ({
   serres = [],
   defaultDomaineId = 'dom_d2',
   onPointWorker,
+  isReadOnly = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAbsent, setSelectedAbsent] = useState<Ouvrier | null>(null);
@@ -55,6 +57,7 @@ export const AbsencesView: React.FC<AbsencesViewProps> = ({
 
   // Action rapide : Pointer un ouvrier arrivé en retard
   const handleStartLatePointage = (ouvrier: Ouvrier) => {
+    if (isReadOnly) return;
     setSelectedAbsent(ouvrier);
     setTaskModalOpen(true);
   };
@@ -192,16 +195,18 @@ export const AbsencesView: React.FC<AbsencesViewProps> = ({
                   </div>
                 </div>
 
-                {/* Bouton pour pointer rapidement un retardataire */}
-                <button
-                  type="button"
-                  onClick={() => handleStartLatePointage(ouvrier)}
-                  className="shrink-0 flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow-xs transition"
-                  title="Enregistrer comme retardataire"
-                >
-                  <CheckCircle className="w-3.5 h-3.5" />
-                  <span>Pointer retard</span>
-                </button>
+                {/* Bouton pour pointer rapidement un retardataire (masqué en lecture seule) */}
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartLatePointage(ouvrier)}
+                    className="shrink-0 flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow-xs transition"
+                    title="Enregistrer comme retardataire"
+                  >
+                    <CheckCircle className="w-3.5 h-3.5" />
+                    <span>Pointer retard</span>
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -209,22 +214,24 @@ export const AbsencesView: React.FC<AbsencesViewProps> = ({
       </div>
 
       {/* Modale d'affectation de tâche si pointage d'un retardataire (sans serre) */}
-      <TaskModal
-        isOpen={taskModalOpen}
-        ouvrier={selectedAbsent}
-        taches={taches}
-        domaines={domaines}
-        defaultDomaineId={defaultDomaineId}
-        onSelectTask={handleConfirmLatePointage}
-        onCancelPointage={() => {
-          setTaskModalOpen(false);
-          setSelectedAbsent(null);
-        }}
-        onClose={() => {
-          setTaskModalOpen(false);
-          setSelectedAbsent(null);
-        }}
-      />
+      {!isReadOnly && (
+        <TaskModal
+          isOpen={taskModalOpen}
+          ouvrier={selectedAbsent}
+          taches={taches}
+          domaines={domaines}
+          defaultDomaineId={defaultDomaineId}
+          onSelectTask={handleConfirmLatePointage}
+          onCancelPointage={() => {
+            setTaskModalOpen(false);
+            setSelectedAbsent(null);
+          }}
+          onClose={() => {
+            setTaskModalOpen(false);
+            setSelectedAbsent(null);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -27,6 +27,12 @@ import {
   mergeCollectionWithConflictLog,
   isDeletedTombstone,
 } from './syncOutbox';
+import {
+  encodeOuvrierNotesWithMeta,
+  encodeReplacementMetaInText,
+  hydrateContractuelOuvrier,
+  hydrateContractuelPointage,
+} from '../utils/contractuelMeta';
 
 const STORAGE_KEYS_CONTRACTUELS = {
   CONTRATS: 'agripointage_contractuels_contrats_v1',
@@ -78,6 +84,19 @@ function isOfflineOrTransientStatus(status?: number): boolean {
   return status >= 500 || status === 408 || status === 429;
 }
 
+function isCurrentUserReadOnly(): boolean {
+  try {
+    const rawUser = localStorage.getItem('agripointage_current_user_v1');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      return parsed?.role === 'lecteur';
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 // Récupération des en-têtes d'autorisation avec Bearer Token (session Supabase obligatoire)
 async function getAuthHeaders(overrides?: { accessToken?: string; companyId?: string }): Promise<HeadersInit> {
   const headers: Record<string, string> = {
@@ -98,9 +117,30 @@ async function getAuthHeaders(overrides?: { accessToken?: string; companyId?: st
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.access_token) {
       headers['Authorization'] = `Bearer ${session.access_token}`;
+      return headers;
     }
   } catch {
-    // Aucune session active : le serveur rejettera avec HTTP 401
+    // ignore
+  }
+
+  if (!(import.meta as any)?.env?.VITE_SUPABASE_URL) {
+    try {
+      const rawUser = localStorage.getItem('agripointage_current_user_v1');
+      const user = rawUser ? JSON.parse(rawUser) : null;
+      if (user?.role === 'lecteur') {
+        headers['Authorization'] = 'Bearer dev_lecteur_token';
+      } else if (user?.role === 'caporal_contractuelles' || user?.module_attribue === 'contractuelles') {
+        headers['Authorization'] = 'Bearer dev_contractuel_token';
+      } else if (user?.role === 'caporal_contractuel' || user?.module_attribue === 'caporal_contractuel') {
+        headers['Authorization'] = 'Bearer dev_caporal_contractuel_token';
+      } else if (user?.role === 'caporal') {
+        headers['Authorization'] = 'Bearer dev_caporal_token';
+      } else {
+        headers['Authorization'] = 'Bearer dev_admin_token';
+      }
+    } catch {
+      // ignore
+    }
   }
 
   return headers;
@@ -183,6 +223,9 @@ export async function getContractuelContrats(
 export async function saveContractuelContrat(
   contratData: Partial<ContractuelContrat>
 ): Promise<{ success: boolean; contrat?: ContractuelContrat; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = contratData.company_id || getActiveCompanyId() || 'cie_lahcen_pointeur';
   const nowIso = new Date().toISOString();
   const isEdit = Boolean(contratData.id);
@@ -266,6 +309,9 @@ export async function importContractuelContrats(
   contrats?: ContractuelContrat[];
   error?: string;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   try {
     const headers = await getAuthHeaders();
     const res = await fetch('/api/contractuels/contrats/import', {
@@ -298,6 +344,9 @@ export async function importContractuelContrats(
 export async function deleteContractuelContrat(
   id: string
 ): Promise<{ success: boolean; message?: string; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -374,14 +423,17 @@ export async function getContractuelOuvriers(
     const data = await res.json();
 
     if (res.ok && data.success && Array.isArray(data.ouvriers)) {
-      const localList = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS);
+      const hydratedRemote = data.ouvriers.map((o: ContractuelOuvrier) => hydrateContractuelOuvrier(o));
+      const localList = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS).map((o) =>
+        hydrateContractuelOuvrier(o)
+      );
       const merged =
-        data.ouvriers.length > 0
+        hydratedRemote.length > 0
           ? mergeCollectionWithConflictLog<ContractuelOuvrier>({
               table: 'contractuels_ouvriers',
               queueKey: OUTBOX_KEYS.CONTRACTUELS,
               localItems: localList,
-              remoteItems: data.ouvriers,
+              remoteItems: hydratedRemote,
               getId: (o) => o.id,
               getCompanyId: (o) => o.company_id,
               scopedCompanyId: companyId || undefined,
@@ -402,9 +454,9 @@ export async function getContractuelOuvriers(
     throw new Error(data.error || 'Erreur lors de la récupération des ouvriers contractuels.');
   } catch (err: any) {
     console.warn('Fallback stockage local getContractuelOuvriers:', err.message);
-    let list = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS).filter(
-      (o) => !isDeletedTombstone('contractuels_ouvriers', o.id)
-    );
+    let list = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS)
+      .filter((o) => !isDeletedTombstone('contractuels_ouvriers', o.id))
+      .map((o) => hydrateContractuelOuvrier(o));
     if (companyId) list = list.filter((o) => !o.company_id || o.company_id === companyId);
     if (filter?.actif) list = list.filter((o) => o.actif);
     if (filter?.domaineId && filter.domaineId !== 'ALL') list = list.filter((o) => o.domaine_id === filter.domaineId);
@@ -415,6 +467,9 @@ export async function getContractuelOuvriers(
 export async function saveContractuelOuvrier(
   ouvrierData: Partial<ContractuelOuvrier>
 ): Promise<{ success: boolean; ouvrier?: ContractuelOuvrier; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = ouvrierData.company_id || getActiveCompanyId() || 'cie_lahcen_pointeur';
   const nowIso = new Date().toISOString();
   const isEdit = Boolean(ouvrierData.id);
@@ -441,20 +496,36 @@ export async function saveContractuelOuvrier(
       throw new Error(data.error || 'Erreur enregistrement ouvrier contractuel.');
     }
 
+    const saved = hydrateContractuelOuvrier(data.ouvrier as ContractuelOuvrier);
     let list = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS);
     if (isEdit) {
-      list = list.map((o) => (o.id === data.ouvrier.id ? data.ouvrier : o));
+      list = list.map((o) => (o.id === saved.id ? saved : o));
     } else {
-      list.push(data.ouvrier);
+      list.push(saved);
     }
     writeLocalList(STORAGE_KEYS_CONTRACTUELS.OUVRIERS, list);
 
-    return { success: true, ouvrier: data.ouvrier };
+    return { success: true, ouvrier: saved };
   } catch (err: any) {
     if (isOfflineOrTransientStatus(lastStatus) && (ouvrierData.nom || ouvrierData.nom_complet)) {
       const localId = ouvrierData.id || `ouv_ctr_off_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const fullName = ouvrierData.nom_complet || `${ouvrierData.nom || ''} ${ouvrierData.prenom || ''}`.trim();
-      const localRecord: ContractuelOuvrier = {
+      const normalizedSerresIds =
+        Array.isArray(ouvrierData.serres_ids) && ouvrierData.serres_ids.length > 0
+          ? ouvrierData.serres_ids
+          : ouvrierData.serre_id
+          ? [ouvrierData.serre_id]
+          : [];
+      const encodedNotes = encodeOuvrierNotesWithMeta(ouvrierData.notes, {
+        serres_ids: normalizedSerresIds,
+        serres_noms: ouvrierData.serres_noms,
+        serres_texte: ouvrierData.serres_texte ?? null,
+        roulement_fixe: ouvrierData.roulement_fixe,
+        quinzaine_ref: ouvrierData.quinzaine_ref ?? null,
+        quinzaine_montant_forfait: ouvrierData.quinzaine_montant_forfait ?? null,
+        tache_habituelle: ouvrierData.tache_habituelle ?? null,
+      });
+      const localRecord: ContractuelOuvrier = hydrateContractuelOuvrier({
         id: localId,
         company_id: companyId,
         nom: ouvrierData.nom || fullName,
@@ -462,16 +533,23 @@ export async function saveContractuelOuvrier(
         nom_complet: fullName,
         matricule: ouvrierData.matricule || `CTR-${Date.now().toString().slice(-4)}`,
         domaine_id: ouvrierData.domaine_id || 'dom_d2',
-        serre_id: ouvrierData.serre_id ?? null,
+        serre_id: normalizedSerresIds[0] || ouvrierData.serre_id || null,
+        serres_ids: normalizedSerresIds,
+        serres_noms: ouvrierData.serres_noms || [],
+        serres_texte: ouvrierData.serres_texte ?? null,
+        roulement_fixe: ouvrierData.roulement_fixe,
+        quinzaine_ref: ouvrierData.quinzaine_ref ?? null,
+        quinzaine_montant_forfait: ouvrierData.quinzaine_montant_forfait ?? null,
+        tache_habituelle: ouvrierData.tache_habituelle ?? null,
         mode_remuneration: ouvrierData.mode_remuneration || 'JOUR',
         prix_convenu: Number(ouvrierData.prix_convenu) || 0,
         unite: ouvrierData.unite || 'JOUR',
         actif: ouvrierData.actif ?? true,
         telephone: ouvrierData.telephone,
-        notes: ouvrierData.notes,
+        notes: encodedNotes,
         created_at: ouvrierData.created_at || nowIso,
         updated_at: nowIso,
-      };
+      });
       let list = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS);
       if (isEdit) {
         list = list.map((o) => (o.id === localId ? localRecord : o));
@@ -495,6 +573,9 @@ export async function saveContractuelOuvrier(
 export async function deleteContractuelOuvrier(
   id: string
 ): Promise<{ success: boolean; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -545,6 +626,15 @@ export async function importContractuelOuvriers(
     prenom?: string;
     nom_complet?: string;
     serre_nom?: string;
+    serre_id?: string | null;
+    serres_ids?: string[];
+    serres_noms?: string[];
+    serres_texte?: string | null;
+    roulement_fixe?: boolean;
+    quinzaine_ref?: string | null;
+    quinzaine_montant_forfait?: number | null;
+    tache_habituelle?: string | null;
+    taches?: string;
     prix_convenu: number;
     mode_remuneration?: ModeRemuneration;
     unite?: string;
@@ -562,6 +652,9 @@ export async function importContractuelOuvriers(
   ouvriers?: ContractuelOuvrier[];
   error?: string;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   try {
     const headers = await getAuthHeaders();
     const res = await fetch('/api/contractuels/ouvriers/import', {
@@ -577,8 +670,11 @@ export async function importContractuelOuvriers(
 
     const raw = localStorage.getItem(STORAGE_KEYS_CONTRACTUELS.OUVRIERS);
     let list: ContractuelOuvrier[] = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(data.ouvriers)) {
-      data.ouvriers.forEach((newO: ContractuelOuvrier) => {
+    const hydratedImported: ContractuelOuvrier[] = Array.isArray(data.ouvriers)
+      ? data.ouvriers.map((newO: ContractuelOuvrier) => hydrateContractuelOuvrier(newO))
+      : [];
+    if (hydratedImported.length > 0) {
+      hydratedImported.forEach((newO) => {
         const idx = list.findIndex((o) => o.id === newO.id);
         if (idx >= 0) list[idx] = newO;
         else list.unshift(newO);
@@ -592,7 +688,7 @@ export async function importContractuelOuvriers(
       createdCount: data.createdCount,
       updatedCount: data.updatedCount,
       skippedCount: data.skippedCount,
-      ouvriers: data.ouvriers,
+      ouvriers: hydratedImported,
     };
   } catch (err: any) {
     return { success: false, error: err.message || 'Erreur réseau.' };
@@ -638,14 +734,17 @@ export async function getContractuelPointages(
     const data = await res.json();
 
     if (res.ok && data.success && Array.isArray(data.pointages)) {
-      const localList = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
+      const hydratedRemote = data.pointages.map((p: ContractuelPointage) => hydrateContractuelPointage(p));
+      const localList = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES).map((p) =>
+        hydrateContractuelPointage(p)
+      );
       const merged =
-        data.pointages.length > 0
+        hydratedRemote.length > 0
           ? mergeCollectionWithConflictLog<ContractuelPointage>({
               table: 'contractuels_pointages',
               queueKey: OUTBOX_KEYS.CONTRACTUELS,
               localItems: localList,
-              remoteItems: data.pointages,
+              remoteItems: hydratedRemote,
               getId: (p) => p.id,
               getCompanyId: (p) => p.company_id,
               scopedCompanyId: companyId || undefined,
@@ -688,9 +787,9 @@ export async function getContractuelPointages(
     throw new Error(data.error || 'Erreur lors de la récupération des pointages contractuels.');
   } catch (err: any) {
     console.warn('Fallback stockage local getContractuelPointages:', err.message);
-    let listP = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES).filter(
-      (p) => !isDeletedTombstone('contractuels_pointages', p.id)
-    );
+    let listP = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES)
+      .filter((p) => !isDeletedTombstone('contractuels_pointages', p.id))
+      .map((p) => hydrateContractuelPointage(p));
     if (companyId) listP = listP.filter((p) => !p.company_id || p.company_id === companyId);
     if (filter?.date) listP = listP.filter((p) => p.date === filter.date);
     if (filter?.startDate && filter?.endDate) {
@@ -724,6 +823,12 @@ export async function saveContractuelPointage(payload: {
   heure_debut?: string | null;
   heure_fin?: string | null;
   duree_heures?: number | null;
+  est_remplacement_roulement?: boolean;
+  remplacement_de_ouvrier_id?: string | null;
+  remplacement_de_nom?: string | null;
+  remplacement_serres_ids?: string[];
+  remplacement_serres_noms?: string[];
+  remplacement_charge_dh?: number;
   activites?: Partial<ContractuelActivite>[];
 }): Promise<{
   success: boolean;
@@ -732,6 +837,9 @@ export async function saveContractuelPointage(payload: {
   message?: string;
   error?: string;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   const nowIso = new Date().toISOString();
   let lastStatus: number | undefined;
@@ -753,14 +861,15 @@ export async function saveContractuelPointage(payload: {
       throw new Error(data.error || 'Erreur enregistrement pointage contractuel.');
     }
 
+    const hydratedP = data.pointage ? hydrateContractuelPointage(data.pointage) : undefined;
     let listP = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
     listP = listP.filter((p) => !(p.date === payload.date && p.ouvrier_id === payload.ouvrier_id));
-    if (data.pointage) {
-      listP.push(data.pointage);
+    if (hydratedP) {
+      listP.push(hydratedP);
     }
     writeLocalList(STORAGE_KEYS_CONTRACTUELS.POINTAGES, listP);
 
-    return data;
+    return { ...data, pointage: hydratedP };
   } catch (err: any) {
     if (isOfflineOrTransientStatus(lastStatus) && payload.ouvrier_id && payload.date) {
       const pointageId = `ptg_ctr_off_${payload.date}_${payload.ouvrier_id}`;
@@ -790,13 +899,19 @@ export async function saveContractuelPointage(payload: {
           unite: a.unite || 'JOUR',
           prix_unitaire: pu,
           montant_total: a.montant_total ?? Math.round(q * pu * 100) / 100,
+          est_remplacement_roulement: payload.est_remplacement_roulement,
+          remplacement_de_ouvrier_id: payload.remplacement_de_ouvrier_id ?? null,
+          remplacement_de_nom: payload.remplacement_de_nom ?? null,
+          remplacement_serres_ids: payload.remplacement_serres_ids,
+          remplacement_serres_noms: payload.remplacement_serres_noms,
+          remplacement_charge_dh: payload.remplacement_charge_dh,
           observation: a.observation ?? null,
           created_at: nowIso,
           updated_at: nowIso,
         };
       });
 
-      const localPointage: ContractuelPointage = {
+      const localPointage: ContractuelPointage = hydrateContractuelPointage({
         id: pointageId,
         company_id: companyId,
         ouvrier_id: payload.ouvrier_id,
@@ -817,15 +932,27 @@ export async function saveContractuelPointage(payload: {
         duree_heures: payload.duree_heures ?? null,
         tarif_initial: payload.tarif_initial,
         montant_propose: payload.montant_propose,
-        motif_modification: payload.motif_modification ?? null,
+        motif_modification: encodeReplacementMetaInText(payload.motif_modification ?? null, {
+          est_remplacement_roulement: payload.est_remplacement_roulement,
+          remplacement_de_ouvrier_id: payload.remplacement_de_ouvrier_id ?? null,
+          remplacement_de_nom: payload.remplacement_de_nom ?? null,
+          remplacement_serres_ids: payload.remplacement_serres_ids,
+          remplacement_serres_noms: payload.remplacement_serres_noms,
+          remplacement_charge_dh: payload.remplacement_charge_dh,
+        }),
         statut_validation: payload.statut_validation || 'BROUILLON',
+        est_remplacement_roulement: payload.est_remplacement_roulement,
+        remplacement_de_ouvrier_id: payload.remplacement_de_ouvrier_id ?? null,
+        remplacement_de_nom: payload.remplacement_de_nom ?? null,
+        remplacement_serres_ids: payload.remplacement_serres_ids,
+        remplacement_serres_noms: payload.remplacement_serres_noms,
+        remplacement_charge_dh: payload.remplacement_charge_dh,
         activites: builtActs,
         montant_total_jour:
-          payload.montant_total_jour ??
-          builtActs.reduce((sum, a) => sum + (Number(a.montant_total) || 0), 0),
+          payload.montant_total_jour ?? 0,
         created_at: nowIso,
         updated_at: nowIso,
-      };
+      });
 
       let listP = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
       listP = listP.filter((p) => !(p.date === payload.date && p.ouvrier_id === payload.ouvrier_id));
@@ -853,6 +980,9 @@ export async function saveContractuelPointage(payload: {
 export async function deleteContractuelPointage(
   id: string
 ): Promise<{ success: boolean; message?: string; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -900,6 +1030,9 @@ export async function deleteContractuelPointage(
 export async function deleteContractuelActivite(
   id: string
 ): Promise<{ success: boolean; message?: string; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = getActiveCompanyId() || 'cie_lahcen_pointeur';
   let lastStatus: number | undefined;
   try {
@@ -939,6 +1072,9 @@ export async function flushContractuelsSyncQueue(options?: {
   ignoreNavigatorOnline?: boolean;
 }): Promise<{ syncedCount: number; failedCount: number; errors: string[] }> {
   const resSummary = { syncedCount: 0, failedCount: 0, errors: [] as string[] };
+  if (isCurrentUserReadOnly()) {
+    return resSummary;
+  }
   if (!options?.ignoreNavigatorOnline && typeof navigator !== 'undefined' && navigator.onLine === false) {
     return resSummary;
   }
@@ -999,6 +1135,10 @@ export async function flushContractuelsSyncQueue(options?: {
           method = 'POST';
           body = JSON.stringify(op.data);
         }
+      } else if (op.table === 'contractuels_pointages_validate') {
+        url = `${prefix}/api/contractuels/pointages/${encodeURIComponent(op.entityId)}/validate`;
+        method = 'POST';
+        body = JSON.stringify(op.data);
       } else if (op.table === 'contractuels_activites' && op.action === 'delete') {
         url = `${prefix}/api/contractuels/activites/${encodeURIComponent(op.entityId)}`;
         method = 'DELETE';
@@ -1026,18 +1166,23 @@ export async function flushContractuelsSyncQueue(options?: {
           list.unshift(resJson.contrat);
           writeLocalList(STORAGE_KEYS_CONTRACTUELS.CONTRATS, list);
         } else if (op.table === 'contractuels_ouvriers' && resJson.ouvrier) {
+          const hydratedO = hydrateContractuelOuvrier(resJson.ouvrier);
           const list = readLocalList<ContractuelOuvrier>(STORAGE_KEYS_CONTRACTUELS.OUVRIERS)
-            .filter((o) => o.id !== op.entityId && o.id !== resJson.ouvrier.id);
-          list.push(resJson.ouvrier);
+            .filter((o) => o.id !== op.entityId && o.id !== hydratedO.id);
+          list.push(hydratedO);
           writeLocalList(STORAGE_KEYS_CONTRACTUELS.OUVRIERS, list);
-        } else if (op.table === 'contractuels_pointages' && resJson.pointage) {
+        } else if (
+          (op.table === 'contractuels_pointages' || op.table === 'contractuels_pointages_validate') &&
+          resJson.pointage
+        ) {
+          const hydratedP = hydrateContractuelPointage(resJson.pointage);
           const list = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES).filter(
             (p) =>
               p.id !== op.entityId &&
-              p.id !== resJson.pointage.id &&
-              !(p.date === resJson.pointage.date && p.ouvrier_id === resJson.pointage.ouvrier_id)
+              p.id !== hydratedP.id &&
+              !(p.date === hydratedP.date && p.ouvrier_id === hydratedP.ouvrier_id)
           );
-          list.push(resJson.pointage);
+          list.push(hydratedP);
           writeLocalList(STORAGE_KEYS_CONTRACTUELS.POINTAGES, list);
         }
       }
@@ -1510,11 +1655,24 @@ export function exportContractuellesExcel(params: {
 
 export async function getContractuelTaches(companyId?: string) {
   const cid = companyId || getActiveCompanyId() || 'cie_lahcen_pointeur';
+  try {
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      const headers = await getAuthHeaders({ companyId: cid });
+      const res = await fetch('/api/contractuels/taches', { headers });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && Array.isArray(data.taches) && data.taches.length > 0) {
+        return { success: true, taches: data.taches };
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
   const res = await getContractuelContrats({ actif: true }, { companyId: cid });
-  const taches = res.contrats.map((c) => ({
+  const fromContrats = res.contrats.map((c) => ({
     id: c.id,
     company_id: c.company_id || cid,
-    code: c.code,
+    code: c.code || 'CTR',
     nom: c.designation,
     tarif_unitaire: c.prix_unitaire,
     remuneration_mode: c.mode_remuneration,
@@ -1524,7 +1682,24 @@ export async function getContractuelTaches(companyId?: string) {
     ouvriers_autorises: 'tous' as const,
     createdAt: c.created_at || '',
   }));
-  return { success: true, taches };
+
+  if (fromContrats.length > 0) {
+    return { success: true, taches: fromContrats };
+  }
+
+  return {
+    success: true,
+    taches: [
+      { id: 'tch_roulement', company_id: cid, code: 'ROUL01', nom: 'ROULEMENT', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_ebourgeonnage', company_id: cid, code: 'EB01', nom: 'ÉBOURGEONNAGE', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_effeuillage', company_id: cid, code: 'E01', nom: 'EFFEUILLAGE', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_attache', company_id: cid, code: 'AT01', nom: 'ATTACHE / PALISSAGE', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_recolte', company_id: cid, code: 'R01', nom: 'RÉCOLTE', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_traitement_phyto', company_id: cid, code: 'PHY01', nom: 'TRAITEMENT PHYTO', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_entretien', company_id: cid, code: 'EN01', nom: 'ENTRETIEN', ouvriers_autorises: 'tous' as const, createdAt: '' },
+      { id: 'tch_plantation', company_id: cid, code: 'P01', nom: 'PLANTATION', ouvriers_autorises: 'tous' as const, createdAt: '' },
+    ],
+  };
 }
 
 export async function validateContractuelPointage(
@@ -1536,33 +1711,76 @@ export async function validateContractuelPointage(
     motif?: string;
     motif_rejet?: string;
   },
-  _options?: any
+  options?: { accessToken?: string; companyId?: string; baseUrl?: string }
 ): Promise<{ success: boolean; pointage?: ContractuelPointage; error?: string }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
+  const companyId = options?.companyId || getActiveCompanyId() || 'cie_lahcen_pointeur';
+  let lastStatus: number | undefined;
+
   try {
-    const list = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
-    const idx = list.findIndex((p) => p.id === pointageId);
-    const targetStatut = (payload.decision || payload.statut || 'VALIDE') as any;
-    const motifText = payload.motif_rejet ?? payload.motif ?? null;
-    if (idx >= 0) {
-      const nextMontantValide =
-        payload.montant_valide !== undefined
-          ? payload.montant_valide
-          : targetStatut === 'REFUSE'
-          ? 0
-          : list[idx].montant_valide ?? list[idx].montant_propose ?? list[idx].montant_total_jour;
-      list[idx] = {
-        ...list[idx],
-        statut_validation: targetStatut,
-        montant_valide: nextMontantValide,
-        montant_total_jour: targetStatut === 'VALIDE' ? Number(nextMontantValide || 0) : list[idx].montant_total_jour,
-        motif_rejet: motifText,
-        motif_refus: targetStatut === 'REFUSE' ? motifText : list[idx].motif_refus ?? null,
-        updated_at: new Date().toISOString(),
-      };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('Hors connexion');
+    }
+    const headers = await getAuthHeaders({
+      accessToken: options?.accessToken,
+      companyId,
+    });
+    const prefix = options?.baseUrl || '';
+    const res = await fetch(`${prefix}/api/contractuels/pointages/${encodeURIComponent(pointageId)}/validate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    lastStatus = res.status;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Erreur validation (${res.status})`);
+    }
+
+    const hydrated = data.pointage ? hydrateContractuelPointage(data.pointage) : undefined;
+    if (hydrated) {
+      const list = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
+      const idx = list.findIndex((p) => p.id === hydrated.id);
+      if (idx >= 0) list[idx] = hydrated;
+      else list.push(hydrated);
       writeLocalList(STORAGE_KEYS_CONTRACTUELS.POINTAGES, list);
     }
-    return { success: true, pointage: idx >= 0 ? list[idx] : undefined };
+    return { success: true, pointage: hydrated };
   } catch (err: any) {
+    if (isOfflineOrTransientStatus(lastStatus)) {
+      const list = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
+      const idx = list.findIndex((p) => p.id === pointageId);
+      const targetStatut = (payload.decision || payload.statut || 'VALIDE') as any;
+      const motifText = payload.motif_rejet ?? payload.motif ?? null;
+      if (idx >= 0) {
+        const nextMontantValide =
+          payload.montant_valide !== undefined
+            ? payload.montant_valide
+            : targetStatut === 'REFUSE'
+            ? 0
+            : list[idx].montant_valide ?? list[idx].montant_propose ?? list[idx].montant_total_jour;
+        list[idx] = {
+          ...list[idx],
+          statut_validation: targetStatut,
+          montant_valide: nextMontantValide,
+          montant_total_jour: targetStatut === 'VALIDE' && list[idx].present ? Number(nextMontantValide || 0) : 0,
+          motif_rejet: motifText,
+          motif_refus: targetStatut === 'REFUSE' ? motifText : list[idx].motif_refus ?? null,
+          updated_at: new Date().toISOString(),
+        };
+        writeLocalList(STORAGE_KEYS_CONTRACTUELS.POINTAGES, list);
+      }
+      enqueueOutboxOp(OUTBOX_KEYS.CONTRACTUELS, {
+        table: 'contractuels_pointages_validate',
+        entityId: pointageId,
+        action: 'upsert',
+        data: payload,
+        companyId,
+      });
+      return { success: true, pointage: idx >= 0 ? list[idx] : undefined };
+    }
     return { success: false, error: err.message };
   }
 }
@@ -1576,7 +1794,7 @@ export async function validateContractuelPointagesBatch(
     motif?: string;
     motif_rejet?: string;
   }>,
-  options?: any
+  options?: { accessToken?: string; companyId?: string; baseUrl?: string }
 ): Promise<{
   success: boolean;
   pointages: ContractuelPointage[];
@@ -1584,31 +1802,77 @@ export async function validateContractuelPointagesBatch(
   updatedCount: number;
   error?: string;
 }> {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, pointages: [], count: 0, updatedCount: 0, error: 'Action interdite en mode lecture seule.' };
+  }
+  const companyId = options?.companyId || getActiveCompanyId() || 'cie_lahcen_pointeur';
+  let lastStatus: number | undefined;
+
   try {
-    const updatedPointages: ContractuelPointage[] = [];
-    for (const item of items) {
-      const res = await validateContractuelPointage(
-        item.id,
-        {
-          statut: item.statut,
-          decision: item.decision,
-          montant_valide: item.montant_valide,
-          motif: item.motif,
-          motif_rejet: item.motif_rejet,
-        },
-        options
-      );
-      if (res.pointage) {
-        updatedPointages.push(res.pointage);
-      }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('Hors connexion');
     }
+    const headers = await getAuthHeaders({
+      accessToken: options?.accessToken,
+      companyId,
+    });
+    const prefix = options?.baseUrl || '';
+    const res = await fetch(`${prefix}/api/contractuels/pointages/validate-batch`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ items }),
+    });
+    lastStatus = res.status;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Erreur validation en lot (${res.status})`);
+    }
+
+    const updatedPointages = (data.pointages || []).map((p: ContractuelPointage) =>
+      hydrateContractuelPointage(p)
+    );
+    if (updatedPointages.length > 0) {
+      const list = readLocalList<ContractuelPointage>(STORAGE_KEYS_CONTRACTUELS.POINTAGES);
+      updatedPointages.forEach((up: ContractuelPointage) => {
+        const idx = list.findIndex((p) => p.id === up.id);
+        if (idx >= 0) list[idx] = up;
+        else list.push(up);
+      });
+      writeLocalList(STORAGE_KEYS_CONTRACTUELS.POINTAGES, list);
+    }
+
     return {
       success: true,
       pointages: updatedPointages,
       count: updatedPointages.length,
-      updatedCount: items.length,
+      updatedCount: data.updatedCount ?? updatedPointages.length,
     };
   } catch (err: any) {
+    if (isOfflineOrTransientStatus(lastStatus)) {
+      const updatedPointages: ContractuelPointage[] = [];
+      for (const item of items) {
+        const res = await validateContractuelPointage(
+          item.id,
+          {
+            statut: item.statut,
+            decision: item.decision,
+            montant_valide: item.montant_valide,
+            motif: item.motif,
+            motif_rejet: item.motif_rejet,
+          },
+          options
+        );
+        if (res.pointage) {
+          updatedPointages.push(res.pointage);
+        }
+      }
+      return {
+        success: true,
+        pointages: updatedPointages,
+        count: updatedPointages.length,
+        updatedCount: updatedPointages.length,
+      };
+    }
     return {
       success: false,
       pointages: [],

@@ -30,7 +30,9 @@ import {
   Settings,
   HelpCircle,
   ExternalLink,
+  Download,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { GazoilMouvement, GazoilMouvementType } from '../types';
 import * as storage from '../services/storage';
 
@@ -64,6 +66,7 @@ interface SuiviGazoilProps {
   onLancerCommande: (quantite: number, dateStr: string, tel?: string) => void;
   onCloturerCommande: () => void;
   onOpenGestion?: () => void;
+  isReadOnly?: boolean;
 }
 
 // Convertir une date ISO (YYYY-MM-DD) en format français (JJ/MM/AAAA)
@@ -95,9 +98,12 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
   onLancerCommande,
   onCloturerCommande,
   onOpenGestion,
+  isReadOnly = false,
 }) => {
   // États des modales
-  const [showInitialStockModal, setShowInitialStockModal] = useState<boolean>(!gazoilStatus.initialSet);
+  const [showInitialStockModal, setShowInitialStockModal] = useState<boolean>(
+    !isReadOnly && !gazoilStatus.initialSet
+  );
   const [initialStockInput, setInitialStockInput] = useState<string>(
     gazoilStatus.stockInitial > 0 ? gazoilStatus.stockInitial.toString() : ''
   );
@@ -120,6 +126,7 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
 
   // Filtre historique
   const [historyFilter, setHistoryFilter] = useState<'tous' | 'entree' | 'sortie'>('tous');
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
 
   // Suggestions d'engins / matériels courants
   const suggestionsEngins = [
@@ -248,6 +255,106 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
     return m.type === historyFilter;
   });
 
+  // Export Excel du suivi Gazoil (Synthèse + Historique filtré + Consommation par engin)
+  const handleExportExcel = () => {
+    const todayIso = getTodayIso();
+    const workbook = XLSX.utils.book_new();
+
+    const filterLabel =
+      historyFilter === 'entree'
+        ? 'Entrées uniquement'
+        : historyFilter === 'sortie'
+        ? 'Sorties uniquement'
+        : 'Tous les mouvements';
+
+    // Feuille 1 : Synthèse du stock Gazoil
+    const syntheseRows = [
+      { Indicateur: 'Entreprise', Valeur: companyName || 'Lahcen Pointeur' },
+      { Indicateur: 'Date export', Valeur: formatDateJJMM(todayIso) },
+      { Indicateur: 'Filtre historique appliqué', Valeur: filterLabel },
+      { Indicateur: 'Stock Initial (L)', Valeur: gazoilStatus.stockInitial },
+      { Indicateur: 'Total Entrées (L)', Valeur: gazoilStatus.totalEntrees },
+      { Indicateur: 'Total Sorties (L)', Valeur: gazoilStatus.totalSorties },
+      { Indicateur: 'Stock Disponible Actuel (L)', Valeur: gazoilStatus.stockActuel },
+      { Indicateur: 'Seuil Alerte (L)', Valeur: gazoilStatus.seuilAlerte },
+      { Indicateur: 'État Stock', Valeur: gazoilStatus.isStockBas ? 'Stock Bas (Alerte)' : 'Normal' },
+    ];
+    const wsSynthese = XLSX.utils.json_to_sheet(syntheseRows);
+    wsSynthese['!cols'] = [{ wch: 28 }, { wch: 32 }];
+    XLSX.utils.book_append_sheet(workbook, wsSynthese, 'Synthèse Gazoil');
+
+    // Feuille 2 : Historique des mouvements (selon filtre actif)
+    const historiqueRows: Array<Record<string, string | number>> = filteredMouvements.map((m) => ({
+      Date: formatDateJJMM(m.date),
+      'Date ISO': m.date,
+      Type: m.type === 'entree' ? 'Entrée / Livraison' : 'Sortie / Consommation',
+      'Entrée (L)': m.type === 'entree' ? Number(m.quantite) || 0 : 0,
+      'Sortie (L)': m.type === 'sortie' ? Number(m.quantite) || 0 : 0,
+      'Impact Stock (L)': m.type === 'entree' ? Number(m.quantite) || 0 : -(Number(m.quantite) || 0),
+      'Engin / Matériel': m.engin_ou_tache || '',
+      'Remarque / N° Bon': m.remarque || '',
+    }));
+
+    const sumEntrees = filteredMouvements
+      .filter((m) => m.type === 'entree')
+      .reduce((acc, m) => acc + (Number(m.quantite) || 0), 0);
+    const sumSorties = filteredMouvements
+      .filter((m) => m.type === 'sortie')
+      .reduce((acc, m) => acc + (Number(m.quantite) || 0), 0);
+
+    historiqueRows.push({
+      Date: 'TOTAL',
+      'Date ISO': `${filteredMouvements.length} mouvement(s)`,
+      Type: filterLabel,
+      'Entrée (L)': Math.round(sumEntrees * 100) / 100,
+      'Sortie (L)': Math.round(sumSorties * 100) / 100,
+      'Impact Stock (L)': Math.round((sumEntrees - sumSorties) * 100) / 100,
+      'Engin / Matériel': '',
+      'Remarque / N° Bon': '',
+    });
+
+    const wsHistorique = XLSX.utils.json_to_sheet(historiqueRows);
+    wsHistorique['!cols'] = [
+      { wch: 14 },
+      { wch: 16 },
+      { wch: 22 },
+      { wch: 13 },
+      { wch: 13 },
+      { wch: 16 },
+      { wch: 24 },
+      { wch: 30 },
+    ];
+    XLSX.utils.book_append_sheet(workbook, wsHistorique, 'Historique Mouvements');
+
+    // Feuille 3 : Récapitulatif sorties par engin / matériel
+    const enginMap = new Map<string, { litres: number; passages: number }>();
+    for (const m of filteredMouvements) {
+      if (m.type !== 'sortie') continue;
+      const key = (m.engin_ou_tache || 'Non précisé').trim() || 'Non précisé';
+      const cur = enginMap.get(key) || { litres: 0, passages: 0 };
+      cur.litres += Number(m.quantite) || 0;
+      cur.passages += 1;
+      enginMap.set(key, cur);
+    }
+    const enginRows = Array.from(enginMap.entries())
+      .sort((a, b) => b[1].litres - a[1].litres)
+      .map(([engin, stats]) => ({
+        'Engin / Matériel': engin,
+        'Total Consommé (L)': Math.round(stats.litres * 100) / 100,
+        'Nb Sorties': stats.passages,
+      }));
+    if (enginRows.length > 0) {
+      const wsEngins = XLSX.utils.json_to_sheet(enginRows);
+      wsEngins['!cols'] = [{ wch: 28 }, { wch: 20 }, { wch: 14 }];
+      XLSX.utils.book_append_sheet(workbook, wsEngins, 'Par Engin');
+    }
+
+    const fileName = `suivi-gazoil-${todayIso}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
+    setExportMessage(`Fichier "${fileName}" exporté`);
+    setTimeout(() => setExportMessage(null), 3500);
+  };
+
   return (
     <div className="space-y-3 pb-24">
       {/* BANNIÈRE ROUGE D'ALERTE : STOCK BAS */}
@@ -264,16 +371,18 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setShowCommandeModal(true);
-              setCommandeSentPrompt(false);
-            }}
-            className="bg-white text-red-700 hover:bg-red-50 font-black text-xs px-3 py-1.5 rounded-xl shadow-xs shrink-0 cursor-pointer transition active:scale-95"
-          >
-            Commander ➔
-          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowCommandeModal(true);
+                setCommandeSentPrompt(false);
+              }}
+              className="bg-white text-red-700 hover:bg-red-50 font-black text-xs px-3 py-1.5 rounded-xl shadow-xs shrink-0 cursor-pointer transition active:scale-95"
+            >
+              Commander ➔
+            </button>
+          )}
         </div>
       )}
 
@@ -294,14 +403,16 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onCloturerCommande}
-            className="bg-slate-950 hover:bg-slate-900 text-white font-bold text-xs px-2.5 py-1.5 rounded-xl shrink-0 transition active:scale-95"
-            title="Marquer comme reçue"
-          >
-            Reçue ✓
-          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={onCloturerCommande}
+              className="bg-slate-950 hover:bg-slate-900 text-white font-bold text-xs px-2.5 py-1.5 rounded-xl shrink-0 transition active:scale-95"
+              title="Marquer comme reçue"
+            >
+              Reçue ✓
+            </button>
+          )}
         </div>
       )}
 
@@ -320,19 +431,21 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setInitialStockInput(gazoilStatus.stockInitial.toString());
-              setConfirmEditInitial(false);
-              setShowInitialStockModal(true);
-            }}
-            className="text-[11px] font-bold text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-700 px-2.5 py-1 rounded-lg border border-slate-600 transition flex items-center gap-1"
-            title="Modifier le stock initial"
-          >
-            <Settings className="w-3 h-3" />
-            Stock initial
-          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setInitialStockInput(gazoilStatus.stockInitial.toString());
+                setConfirmEditInitial(false);
+                setShowInitialStockModal(true);
+              }}
+              className="text-[11px] font-bold text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-700 px-2.5 py-1 rounded-lg border border-slate-600 transition flex items-center gap-1"
+              title="Modifier le stock initial"
+            >
+              <Settings className="w-3 h-3" />
+              Stock initial
+            </button>
+          )}
         </div>
 
         {/* AFFICHAGE DU STOCK EN GROS */}
@@ -369,111 +482,135 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
         </div>
       </div>
 
-      {/* BOUTONS D'ACTIONS PRINCIPALES */}
-      <div className="grid grid-cols-2 gap-2">
-        {/* BOUTON NOUVELLE ENTRÉE */}
-        <button
-          type="button"
-          onClick={() => {
-            setModalMouvementType('entree');
-            setMvtDate(getTodayIso());
-            setMvtQuantite('');
-            setMvtRemarque('');
-            setMvtError(null);
-          }}
-          className="bg-emerald-600 hover:bg-emerald-700 text-white p-3.5 rounded-2xl shadow-sm flex items-center justify-center gap-2 font-black text-sm transition active:scale-95 cursor-pointer"
-        >
-          <PlusCircle className="w-5 h-5 text-emerald-200" />
-          <span>+ Entrée (Achat)</span>
-        </button>
+      {/* BOUTONS D'ACTIONS PRINCIPALES (MASQUÉS EN LECTURE SEULE) */}
+      {!isReadOnly && (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            {/* BOUTON NOUVELLE ENTRÉE */}
+            <button
+              type="button"
+              onClick={() => {
+                setModalMouvementType('entree');
+                setMvtDate(getTodayIso());
+                setMvtQuantite('');
+                setMvtRemarque('');
+                setMvtError(null);
+              }}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white p-3.5 rounded-2xl shadow-sm flex items-center justify-center gap-2 font-black text-sm transition active:scale-95 cursor-pointer"
+            >
+              <PlusCircle className="w-5 h-5 text-emerald-200" />
+              <span>+ Entrée (Achat)</span>
+            </button>
 
-        {/* BOUTON NOUVELLE SORTIE */}
-        <button
-          type="button"
-          onClick={() => {
-            setModalMouvementType('sortie');
-            setMvtDate(getTodayIso());
-            setMvtQuantite('');
-            setMvtEngin('');
-            setMvtRemarque('');
-            setMvtError(null);
-          }}
-          className="bg-rose-600 hover:bg-rose-700 text-white p-3.5 rounded-2xl shadow-sm flex items-center justify-center gap-2 font-black text-sm transition active:scale-95 cursor-pointer"
-        >
-          <MinusCircle className="w-5 h-5 text-rose-200" />
-          <span>− Sortie (Engin)</span>
-        </button>
-      </div>
+            {/* BOUTON NOUVELLE SORTIE */}
+            <button
+              type="button"
+              onClick={() => {
+                setModalMouvementType('sortie');
+                setMvtDate(getTodayIso());
+                setMvtQuantite('');
+                setMvtEngin('');
+                setMvtRemarque('');
+                setMvtError(null);
+              }}
+              className="bg-rose-600 hover:bg-rose-700 text-white p-3.5 rounded-2xl shadow-sm flex items-center justify-center gap-2 font-black text-sm transition active:scale-95 cursor-pointer"
+            >
+              <MinusCircle className="w-5 h-5 text-rose-200" />
+              <span>− Sortie (Engin)</span>
+            </button>
+          </div>
 
-      {/* BOUTON COMMANDE GAZOIL (WHATSAPP) */}
-      <button
-        type="button"
-        onClick={() => {
-          setShowCommandeModal(true);
-          setCommandeSentPrompt(false);
-        }}
-        className="w-full bg-linear-to-r from-[#075E54] to-[#128C7E] hover:from-[#128C7E] hover:to-[#075E54] active:scale-[0.99] text-white p-3.5 rounded-2xl shadow-md flex items-center justify-between transition cursor-pointer"
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
-            <MessageSquare className="w-5 h-5 text-[#25D366]" />
-          </div>
-          <div className="text-left">
-            <div className="font-black text-sm flex items-center gap-1.5">
-              <span>Commande gazoil</span>
-              <span className="bg-[#25D366] text-slate-950 text-[10px] px-1.5 py-0.5 rounded-md font-bold uppercase">
-                WhatsApp
-              </span>
+          {/* BOUTON COMMANDE GAZOIL (WHATSAPP) */}
+          <button
+            type="button"
+            onClick={() => {
+              setShowCommandeModal(true);
+              setCommandeSentPrompt(false);
+            }}
+            className="w-full bg-linear-to-r from-[#075E54] to-[#128C7E] hover:from-[#128C7E] hover:to-[#075E54] active:scale-[0.99] text-white p-3.5 rounded-2xl shadow-md flex items-center justify-between transition cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                <MessageSquare className="w-5 h-5 text-[#25D366]" />
+              </div>
+              <div className="text-left">
+                <div className="font-black text-sm flex items-center gap-1.5">
+                  <span>Commande gazoil</span>
+                  <span className="bg-[#25D366] text-slate-950 text-[10px] px-1.5 py-0.5 rounded-md font-bold uppercase">
+                    WhatsApp
+                  </span>
+                </div>
+                <div className="text-[11px] text-emerald-100">
+                  Message D2 prêt à l'envoi • Par défaut 100 L
+                </div>
+              </div>
             </div>
-            <div className="text-[11px] text-emerald-100">
-              Message D2 prêt à l'envoi • Par défaut 100 L
+            <div className="bg-white text-emerald-950 font-black text-xs px-3 py-2 rounded-xl shrink-0 shadow-2xs">
+              Commander ➔
             </div>
-          </div>
-        </div>
-        <div className="bg-white text-emerald-950 font-black text-xs px-3 py-2 rounded-xl shrink-0 shadow-2xs">
-          Commander ➔
-        </div>
-      </button>
+          </button>
+        </>
+      )}
 
       {/* HISTORIQUE DES MOUVEMENTS */}
       <div className="bg-white rounded-2xl shadow-xs border border-slate-200 p-3 sm:p-4">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h3 className="text-sm font-black text-slate-800">Historique des Mouvements</h3>
             <p className="text-[11px] text-slate-500">Du plus récent au plus ancien</p>
           </div>
 
-          {/* Filtre */}
-          <div className="flex items-center bg-slate-100 p-0.5 rounded-xl text-xs font-bold">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Bouton Exporter Excel */}
             <button
               type="button"
-              onClick={() => setHistoryFilter('tous')}
-              className={`px-2 py-1 rounded-lg transition ${
-                historyFilter === 'tous' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
-              }`}
+              onClick={handleExportExcel}
+              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-2xs transition active:scale-95 cursor-pointer"
+              title="Exporter le suivi gazoil en Excel"
             >
-              Tous ({mouvements.length})
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Exporter</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setHistoryFilter('entree')}
-              className={`px-2 py-1 rounded-lg transition ${
-                historyFilter === 'entree' ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-500'
-              }`}
-            >
-              Entrées
-            </button>
-            <button
-              type="button"
-              onClick={() => setHistoryFilter('sortie')}
-              className={`px-2 py-1 rounded-lg transition ${
-                historyFilter === 'sortie' ? 'bg-rose-600 text-white shadow-2xs' : 'text-slate-500'
-              }`}
-            >
-              Sorties
-            </button>
+
+            {/* Filtre */}
+            <div className="flex items-center bg-slate-100 p-0.5 rounded-xl text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('tous')}
+                className={`px-2 py-1 rounded-lg transition ${
+                  historyFilter === 'tous' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                Tous ({mouvements.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('entree')}
+                className={`px-2 py-1 rounded-lg transition ${
+                  historyFilter === 'entree' ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                Entrées
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('sortie')}
+                className={`px-2 py-1 rounded-lg transition ${
+                  historyFilter === 'sortie' ? 'bg-rose-600 text-white shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                Sorties
+              </button>
+            </div>
           </div>
         </div>
+
+        {exportMessage && (
+          <div className="mb-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold px-3 py-2 rounded-xl flex items-center gap-1.5">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{exportMessage}</span>
+          </div>
+        )}
 
         {filteredMouvements.length === 0 ? (
           <div className="text-center py-8 text-slate-400">
@@ -535,22 +672,24 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
                     {mvt.type === 'entree' ? `+${mvt.quantite} L` : `-${mvt.quantite} L`}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          `Supprimer ce mouvement de ${mvt.quantite} L du ${formatDateJJMM(mvt.date)} ? Le stock sera recalculé.`
-                        )
-                      ) {
-                        onDeleteMouvement(mvt.id);
-                      }
-                    }}
-                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
-                    title="Supprimer cette erreur"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {!isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Supprimer ce mouvement de ${mvt.quantite} L du ${formatDateJJMM(mvt.date)} ? Le stock sera recalculé.`
+                          )
+                        ) {
+                          onDeleteMouvement(mvt.id);
+                        }
+                      }}
+                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                      title="Supprimer cette erreur"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -561,7 +700,7 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
       {/* ========================================================================= */}
       {/* MODALE 1 : CONFIGURATION DU STOCK INITIAL */}
       {/* ========================================================================= */}
-      {showInitialStockModal && (
+      {!isReadOnly && showInitialStockModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in">
           <div className="bg-white rounded-3xl max-w-sm w-full p-5 shadow-2xl border border-slate-200">
             <div className="flex items-center justify-between mb-3">

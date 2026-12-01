@@ -422,9 +422,16 @@ export interface ContractuelOuvrier {
   nom_complet: string;
   matricule: string;
   domaine_id: string; // Ex: 'dom_d2'
-  serre_id?: string | null; // Serre habituelle
+  serre_id?: string | null; // Serre principale (compatibilité rétroactive)
+  serres_ids?: string[]; // Plusieurs serres fixes ou habituelles dans le domaine
+  serres_noms?: string[];
+  serres_texte?: string | null;
+  roulement_fixe?: boolean; // Titulaire fixe de serre(s) en tâche Roulement sur la quinzaine
+  quinzaine_ref?: string | null; // Ex: '2026-12-Q1'
+  quinzaine_montant_forfait?: number | null; // Optionnel : forfait fixe quinzaine en DH
+  tache_habituelle?: string | null; // Ex: 'ROULEMENT', 'ÉBOURGEONNAGE'
   mode_remuneration: ModeRemuneration;
-  prix_convenu: number; // Prix en DH
+  prix_convenu: number; // Prix en DH (taman dyal nhar ou forfait)
   unite?: string; // Ex: 'JOUR', 'TACHE', 'CAISSE', 'KG', 'HEURE', 'PIÈCE'
   actif: boolean;
   telephone?: string;
@@ -497,6 +504,12 @@ export interface ContractuelActivite {
   montant_valide?: number | null;
   montant_total: number; // Montant officiel validé (ou proposé si workflow en cours sur vue caporal)
   statut_validation?: StatutValidationContractuel;
+  est_remplacement_roulement?: boolean;
+  remplacement_de_ouvrier_id?: string | null;
+  remplacement_de_nom?: string | null;
+  remplacement_serres_ids?: string[];
+  remplacement_serres_noms?: string[];
+  remplacement_charge_dh?: number;
   observation?: string | null;
   created_by_id?: string;
   created_by_nom?: string;
@@ -540,6 +553,12 @@ export interface ContractuelPointage {
   historique_validations?: ContractuelHistoriqueEntry[];
   activites?: ContractuelActivite[];
   montant_total_jour: number; // Montant officiel validé (0 si non validé ou absent)
+  est_remplacement_roulement?: boolean;
+  remplacement_de_ouvrier_id?: string | null;
+  remplacement_de_nom?: string | null;
+  remplacement_serres_ids?: string[];
+  remplacement_serres_noms?: string[];
+  remplacement_charge_dh?: number;
   created_by_id?: string;
   created_by_nom?: string;
   created_at: string;
@@ -564,6 +583,80 @@ export interface ContractuelStats {
   totalAyantTravaille: number;
   totalTachesRealisees: number;
   montantTotalJourDH: number;
+}
+
+export type QuinzaineCode = 'Q1' | 'Q2';
+
+export type RoulementDeductionMode =
+  | 'DEDUCTION_BASE_QUINZAINE'
+  | 'DEDUCTION_SUR_GAINS'
+  | 'JOURNALIER_SANS_DOUBLE_DEDUCTION';
+
+export interface ContractuelRemplacementDetail {
+  date: string;
+  pointage_id: string;
+  remplacant_id: string;
+  remplacant_nom: string;
+  remplacant_matricule: string;
+  serres_ids: string[];
+  serres_noms: string[];
+  montant_paye: number;
+  statut_validation: StatutValidationContractuel;
+}
+
+export interface ContractuelRoulementWorkerSummary {
+  ouvrier: ContractuelOuvrier;
+  domaineId: string;
+  domaineCode: string;
+  fixedSerres: Array<{ id: string; nom: string; code: string }>;
+  tarifJour: number;
+  forfaitQuinzaine: number | null;
+  joursPresents: number;
+  joursAbsents: number;
+  joursAbsentsRemplaces: number;
+  montantBrutTravaille: number;
+  montantBrutBase: number;
+  totalChargeRemplacementDeduit: number;
+  montantNetTitulaire: number;
+  totalPayeAuxRemplacants: number;
+  remplacements: ContractuelRemplacementDetail[];
+}
+
+export interface ContractuelSerreTaskWorkerLine {
+  workerId: string;
+  nomComplet: string;
+  matricule: string;
+  roleType: 'TITULAIRE_ROULEMENT' | 'REMPLACANT_ROULEMENT' | 'STANDARD';
+  remplaceDeNom?: string | null;
+  joursCount: number;
+  heuresCount: number;
+  montantBrut: number;
+  deductionRemplacement: number;
+  montantNetSerre: number;
+  dates: string[];
+}
+
+export interface ContractuelSerreTaskBreakdown {
+  taskKey: string;
+  taskLabel: string;
+  isRoulement: boolean;
+  totalBrut: number;
+  totalDeductions: number;
+  totalNet: number;
+  workerLines: ContractuelSerreTaskWorkerLine[];
+}
+
+export interface ContractuelSerreDetailedSummary {
+  serreId: string;
+  serreNom: string;
+  serreCode: string;
+  domaineId: string;
+  domaineCode: string;
+  titulairesRoulement: Array<{ id: string; nom: string }>;
+  tasks: ContractuelSerreTaskBreakdown[];
+  nbOuvriersDistincts: number;
+  nbInterventions: number;
+  totalCoutSerre: number;
 }
 
 

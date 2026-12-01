@@ -32,7 +32,8 @@ import {
 } from 'lucide-react';
 import { Company, Ouvrier, Tache, Domaine } from '../types';
 import * as storage from '../services/storage';
-import { syncQueueToSupabase } from '../services/supabaseSync';
+import { syncBidirectionalAll } from '../services/globalSyncService';
+import { classifySyncError, recordSyncOutcome } from '../services/syncOutbox';
 import { useUser } from '../context/UserContext';
 import { ImportOuvriersModal } from './ImportOuvriersModal';
 import { ImportTachesModal } from './ImportTachesModal';
@@ -71,7 +72,22 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
   selectedDate,
   onSelectDate,
 }) => {
-  const { isReadOnly } = useUser();
+  const { user, isReadOnly } = useUser();
+  const triggerGestionSync = (context: string) => {
+    if (isReadOnly) return;
+    const activeUser = user || storage.getCurrentUser();
+    if (!activeUser || activeUser.id === 'usr_guest' || !activeUser.company_id) return;
+    void syncBidirectionalAll({
+      companyId: currentCompany.id,
+      user: activeUser,
+      dateIso: selectedDate,
+      skipAdminBackfill: true,
+    }).catch((err) => {
+      const classified = classifySyncError(err, { module: context });
+      console.warn(`[gestion:${context}] Échec synchronisation:`, classified.message);
+      recordSyncOutcome({ errors: [classified], succeeded: false });
+    });
+  };
   // Sous-onglets de gestion
   const [activeSubTab, setActiveSubTab] = useState<
     'ouvriers' | 'taches' | 'domaines' | 'gazoil' | 'historique' | 'societes'
@@ -321,7 +337,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       return;
     }
 
-    syncQueueToSupabase().catch(() => {});
+    triggerGestionSync('mutation');
     setOuvrierSuccess(
       editingOuvrier
         ? `Ouvrier #${num} modifié avec succès !`
@@ -334,7 +350,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
   const handleToggleOuvrier = (ouvrier: Ouvrier) => {
     if (isReadOnly) return;
     storage.toggleOuvrierActif(ouvrier.id);
-    syncQueueToSupabase().catch(() => {});
+    triggerGestionSync('mutation');
   };
 
   const handleDeleteOuvrier = (ouvrier: Ouvrier) => {
@@ -345,7 +361,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       )
     ) {
       storage.deleteOuvrier(ouvrier.id);
-      syncQueueToSupabase().catch(() => {});
+      triggerGestionSync('mutation');
     }
   };
 
@@ -391,7 +407,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       return;
     }
 
-    syncQueueToSupabase().catch(() => {});
+    triggerGestionSync('mutation');
     setShowTacheForm(false);
     setEditingTache(null);
     setTacheCode('');
@@ -408,7 +424,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
     if (isReadOnly) return;
     if (window.confirm(`Supprimer la tâche "${tache.code ? `${tache.code} - ${tache.nom}` : tache.nom}" ?`)) {
       storage.deleteTache(tache.id);
-      syncQueueToSupabase().catch(() => {});
+      triggerGestionSync('mutation');
     }
   };
 
@@ -462,12 +478,14 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
 
   const handleCreateCompany = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     if (!newCompanyNom.trim()) return;
 
     const created = storage.saveCompany({
       nom: newCompanyNom.trim(),
       ville: newCompanyVille.trim(),
     });
+    triggerGestionSync('company');
 
     onSwitchCompany(created.id);
     setNewCompanyNom('');
@@ -487,7 +505,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       return;
     }
     storage.setSeuilAlerteGazoil(currentCompany.id, val);
-    syncQueueToSupabase().catch(() => {});
+    triggerGestionSync('mutation');
     setGazoilMessage(`✓ Seuil d'alerte gazoil enregistré à ${val} L.`);
     setTimeout(() => setGazoilMessage(null), 3000);
   };
@@ -500,7 +518,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       return;
     }
     storage.setStockInitialGazoil(currentCompany.id, val);
-    syncQueueToSupabase().catch(() => {});
+    triggerGestionSync('mutation');
     setShowConfirmStockInitialModal(false);
     setGazoilMessage(`✓ Stock initial gazoil mis à jour à ${val} L.`);
     setTimeout(() => setGazoilMessage(null), 3000);
@@ -566,10 +584,13 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
   };
 
   const handleConfirmRestore = () => {
-    if (!restorePreview) return;
+    if (!restorePreview || isReadOnly) return;
     const res = storage.importBackupJSON(restorePreview.content);
     setRestorePreview(null);
     setBackupMessage(res.message);
+    if (res.success) {
+      triggerGestionSync('backfill');
+    }
     setTimeout(() => setBackupMessage(null), 4000);
   };
 
@@ -2034,6 +2055,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
         companyId={currentCompany.id}
         existingWorkers={allOuvriers}
         onImportSuccess={({ added, updated, deactivated, doublons, erreurs }) => {
+          triggerGestionSync('import_ouvriers');
           const details: string[] = [];
           if (added) details.push(`${added} ajouté(s)`);
           if (updated) details.push(`${updated} mis à jour`);
@@ -2053,6 +2075,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
         companyId={currentCompany.id}
         existingTasks={taches}
         onImportSuccess={({ added, updated, deactivated }) => {
+          triggerGestionSync('import_taches');
           const details: string[] = [];
           if (added) details.push(`${added} ajoutée(s)`);
           if (updated) details.push(`${updated} mise(s) à jour`);

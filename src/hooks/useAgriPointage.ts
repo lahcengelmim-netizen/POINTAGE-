@@ -22,21 +22,14 @@ import {
   OuvrierDomaineAffectation,
 } from '../types';
 import * as storage from '../services/storage';
-import {
-  syncPointageQueueToSupabase,
-  syncReferentielsQueueToSupabase,
-  syncGazoilQueueToSupabase,
-  syncQueueToSupabase,
-  pullAllCoreModulesFromSupabase,
-} from '../services/supabaseSync';
-import { getPermittedSyncScope } from '../services/globalSyncService';
+import { syncBidirectionalAll } from '../services/globalSyncService';
+import { classifySyncError, recordSyncOutcome } from '../services/syncOutbox';
 import { generateWhatsAppRecap } from '../utils/whatsappFormatter';
 import {
   calculerPointageFinancierMatin,
   CalculFinancierPointageResult,
 } from '../utils/pointageFinancier';
 import {
-  syncAndFetchHeuresSupplementairesServer,
   createHeureSupplementaireServer,
   updateHeureSupplementaireServer,
   deleteHeureSupplementaireServer,
@@ -83,28 +76,30 @@ export function useAgriPointage() {
     return unsubscribe;
   }, []);
 
-  // Synchronisation automatique de la file pointage/affectations et des référentiels autorisés
-  useEffect(() => {
-    const syncAll = () => {
+  // Déclencheur unifié après mutation (passe par le mutex globalSyncService sans boucle concurrente)
+  const triggerUnifiedBackgroundSync = useCallback(
+    (contextModule: string) => {
       const user = storage.getCurrentUser();
       if (!user || user.id === 'usr_guest' || !user.company_id) return;
+      if (String(user.role || '').trim().toLowerCase() === 'lecteur') return;
       const targetCompanyId =
         user.role === 'admin' ? effectiveCompanyId : user.company_id.trim();
-      const scope = getPermittedSyncScope(user);
-      const allowedPushTables = new Set<string>(scope.allowedCorePushTables);
-      if (allowedPushTables.size > 0) {
-        syncQueueToSupabase({ allowedTables: allowedPushTables }).catch(() => {});
-      }
-      if (scope.allowedCoreTables.size > 0) {
-        pullAllCoreModulesFromSupabase(targetCompanyId, {
-          allowedTables: scope.allowedCoreTables,
-        }).catch(() => {});
-      }
-    };
-    syncAll();
-    window.addEventListener('online', syncAll);
-    return () => window.removeEventListener('online', syncAll);
-  }, [effectiveCompanyId, currentUser?.id, currentUser?.role, currentUser?.company_id]);
+      void syncBidirectionalAll({
+        companyId: targetCompanyId,
+        user,
+        dateIso: selectedDate,
+        skipAdminBackfill: true,
+      }).catch((err) => {
+        const classified = classifySyncError(err, { module: contextModule });
+        console.warn(`[sync:${contextModule}] Échec synchronisation arrière-plan:`, classified.message);
+        recordSyncOutcome({
+          errors: [classified],
+          succeeded: false,
+        });
+      });
+    },
+    [effectiveCompanyId, selectedDate]
+  );
 
   // Liste des sociétés
   const companies = useMemo(() => {
@@ -173,13 +168,7 @@ export function useAgriPointage() {
     return storage.getAllHeuresSupplementaires(effectiveCompanyId);
   }, [effectiveCompanyId, updateTick]);
 
-  // Synchronisation des heures supplémentaires depuis le serveur (strictement réservé à l'Admin)
-  useEffect(() => {
-    if (!currentUser || currentUser.id === 'usr_guest' || currentUser.role !== 'admin') {
-      return;
-    }
-    syncAndFetchHeuresSupplementairesServer({ date: selectedDate }).catch(() => {});
-  }, [selectedDate, effectiveCompanyId, currentUser?.id, currentUser?.role]);
+  // Les heures supplémentaires sont synchronisées via App.tsx -> syncBidirectionalAll (Admin & Lecteur)
 
   // Affectations de tâches pour la société et la date sélectionnée
   const affectations = useMemo(() => {
@@ -372,12 +361,12 @@ export function useAgriPointage() {
         serreNom
       );
       if (res.success && res.pointage) {
-        syncPointageQueueToSupabase().catch(() => {});
+        triggerUnifiedBackgroundSync('pointages');
         return { success: true, message: 'Pointage enregistré avec succès !', pointage: res.pointage };
       }
       return { success: false, message: res.error || 'Erreur lors de l\'enregistrement.' };
     },
-    [effectiveCompanyId, selectedDate, defaultDomaineId]
+    [effectiveCompanyId, selectedDate, defaultDomaineId, triggerUnifiedBackgroundSync]
   );
 
   // Affectation des ouvriers et serres multiples aux tâches
@@ -389,11 +378,11 @@ export function useAgriPointage() {
     ) => {
       const res = storage.setTaskWorkers(effectiveCompanyId, selectedDate, tacheId, ouvrierIds, options);
       if (res.success) {
-        syncPointageQueueToSupabase().catch(() => {});
+        triggerUnifiedBackgroundSync('pointages');
       }
       return res;
     },
-    [effectiveCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
   );
 
   const saveTaskSerres = useCallback(
@@ -407,19 +396,19 @@ export function useAgriPointage() {
         serreNoms
       );
       if (res.success) {
-        syncPointageQueueToSupabase().catch(() => {});
+        triggerUnifiedBackgroundSync('pointages');
       }
       return res;
     },
-    [effectiveCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
   );
 
   const removeWorkerFromTask = useCallback(
     (ouvrierId: string, tacheId: string) => {
       storage.removeWorkerFromTask(effectiveCompanyId, selectedDate, ouvrierId, tacheId);
-      syncPointageQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('pointages');
     },
-    [effectiveCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
   );
 
   const assignWorkerToTask = useCallback(
@@ -440,11 +429,11 @@ export function useAgriPointage() {
         serreNom
       );
       if (res.success) {
-        syncPointageQueueToSupabase().catch(() => {});
+        triggerUnifiedBackgroundSync('pointages');
       }
       return res;
     },
-    [effectiveCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
   );
 
   const updateAffectation = useCallback(
@@ -454,17 +443,17 @@ export function useAgriPointage() {
     ) => {
       const res = storage.updateAffectationTache(affectationId, updates);
       if (res.success) {
-        syncPointageQueueToSupabase().catch(() => {});
+        triggerUnifiedBackgroundSync('pointages');
       }
       return res;
     },
-    []
+    [triggerUnifiedBackgroundSync]
   );
 
   const removeAffectation = useCallback((affectationId: string) => {
     storage.removeAffectationById(affectationId);
-    syncPointageQueueToSupabase().catch(() => {});
-  }, []);
+    triggerUnifiedBackgroundSync('pointages');
+  }, [triggerUnifiedBackgroundSync]);
 
   // Sauvegarde et nettoyage complet
   const getLastBackupDate = useCallback(() => {
@@ -486,42 +475,42 @@ export function useAgriPointage() {
         tache_id: updates.tacheId,
         domaine_id: updates.domaineId,
       });
-      syncPointageQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('pointages');
     },
-    []
+    [triggerUnifiedBackgroundSync]
   );
 
   // Modifier la tâche d'un pointage existant (rétro-compatibilité)
   const updateTask = useCallback((pointageId: string, tacheId: string | null) => {
     storage.updatePointageTache(pointageId, tacheId);
-    syncPointageQueueToSupabase().catch(() => {});
-  }, []);
+    triggerUnifiedBackgroundSync('pointages');
+  }, [triggerUnifiedBackgroundSync]);
 
   // Gestion des domaines
   const saveDomaine = useCallback(
     (dom: { id?: string; nom: string; ordre?: number }) => {
       const res = storage.saveDomaine(dom, effectiveCompanyId);
-      if (res?.id) syncReferentielsQueueToSupabase().catch(() => {});
+      if (res?.id) triggerUnifiedBackgroundSync('referentiels');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const deleteDomaine = useCallback(
     (id: string) => {
       const res = storage.deleteDomaine(id, effectiveCompanyId);
-      if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('referentiels');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const updateDomainesOrder = useCallback(
     (domList: Domaine[]) => {
       storage.updateDomainesOrder(domList, effectiveCompanyId);
-      syncReferentielsQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('referentiels');
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const setDefaultDomaineId = useCallback((id: string) => {
@@ -531,18 +520,18 @@ export function useAgriPointage() {
   // Annuler / supprimer un pointage (en cas d'erreur de frappe)
   const removePointage = useCallback((pointageId: string) => {
     storage.deletePointage(pointageId);
-    syncPointageQueueToSupabase().catch(() => {});
-  }, []);
+    triggerUnifiedBackgroundSync('pointages');
+  }, [triggerUnifiedBackgroundSync]);
 
   // Passer un ouvrier en Absent (retire ses affectations de tâches du jour)
   const passerEnAbsent = useCallback(
     (ouvrierId: string, date?: string) => {
       const targetDate = date || selectedDate;
       const res = storage.passerPointageEnAbsent(effectiveCompanyId, ouvrierId, targetDate);
-      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('pointages');
       return res;
     },
-    [effectiveCompanyId, selectedDate]
+    [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
   );
 
   // Passer un ouvrier en Présent (sans tâche, avec domaine du jour)
@@ -555,19 +544,19 @@ export function useAgriPointage() {
         targetDate,
         domaineId || defaultDomaineId
       );
-      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('pointages');
       return res;
     },
-    [effectiveCompanyId, selectedDate, defaultDomaineId]
+    [effectiveCompanyId, selectedDate, defaultDomaineId, triggerUnifiedBackgroundSync]
   );
 
   // Changer de domaine pour un pointage
   const changerDomaine = useCallback(
     (pointageId: string, newDomaineId: string) => {
       storage.updatePointageDomaine(pointageId, newDomaineId);
-      syncPointageQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('pointages');
     },
-    []
+    [triggerUnifiedBackgroundSync]
   );
 
   // Nombre de tâches affectées à un ouvrier pour une date
@@ -746,19 +735,19 @@ export function useAgriPointage() {
   const setStockInitialGazoil = useCallback(
     (stockInitial: number) => {
       const res = storage.setStockInitialGazoil(effectiveCompanyId, stockInitial);
-      syncGazoilQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('gazoil');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const setSeuilAlerteGazoil = useCallback(
     (seuil: number) => {
       const res = storage.setSeuilAlerteGazoil(effectiveCompanyId, seuil);
-      syncGazoilQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('gazoil');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const addGazoilMouvement = useCallback(
@@ -770,32 +759,32 @@ export function useAgriPointage() {
       remarque?: string;
     }) => {
       const res = storage.addGazoilMouvement(effectiveCompanyId, mvt);
-      if (res.success) syncGazoilQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('gazoil');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const deleteGazoilMouvement = useCallback(
     (id: string) => {
       storage.deleteGazoilMouvement(effectiveCompanyId, id);
-      syncGazoilQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('gazoil');
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const lancerCommandeGazoil = useCallback(
     (quantite: number, dateStr: string, tel?: string) => {
       storage.lancerCommandeGazoil(effectiveCompanyId, quantite, dateStr, tel);
-      syncGazoilQueueToSupabase().catch(() => {});
+      triggerUnifiedBackgroundSync('gazoil');
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const cloturerCommandeGazoil = useCallback(() => {
     storage.cloturerCommandeGazoil(effectiveCompanyId);
-    syncGazoilQueueToSupabase().catch(() => {});
-  }, [effectiveCompanyId]);
+    triggerUnifiedBackgroundSync('gazoil');
+  }, [effectiveCompanyId, triggerUnifiedBackgroundSync]);
 
   const users = useMemo(() => {
     void updateTick;
@@ -819,22 +808,22 @@ export function useAgriPointage() {
   const saveSerre = useCallback(
     (data: { id?: string; code: string; nom: string; actif?: boolean; domaine_id?: string | null }) => {
       const res = storage.saveSerre(effectiveCompanyId, data);
-      if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('referentiels');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const deleteSerre = useCallback((id: string) => {
     const res = storage.deleteSerre(id);
-    if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+    if (res.success) triggerUnifiedBackgroundSync('referentiels');
     return res;
-  }, []);
+  }, [triggerUnifiedBackgroundSync]);
 
   const toggleSerreActif = useCallback((id: string) => {
     storage.toggleSerreActif(id);
-    syncReferentielsQueueToSupabase().catch(() => {});
-  }, []);
+    triggerUnifiedBackgroundSync('referentiels');
+  }, [triggerUnifiedBackgroundSync]);
 
   // Récolte (Harvest)
   const allRecoltes = useMemo(() => {
@@ -847,9 +836,11 @@ export function useAgriPointage() {
       entries: Parameters<typeof storage.addRecolteEntries>[1],
       author: { id: string; nom: string }
     ) => {
-      return storage.addRecolteEntries(effectiveCompanyId, entries, author);
+      const res = storage.addRecolteEntries(effectiveCompanyId, entries, author);
+      if (res.success) triggerUnifiedBackgroundSync('recolte');
+      return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const updateRecolte = useCallback(
@@ -858,14 +849,18 @@ export function useAgriPointage() {
       partial: { caisses?: number; notes?: string; date?: string; serre_id?: string; serre_nom?: string },
       updatedBy: { id: string; nom: string }
     ) => {
-      return storage.updateRecolteEntry(id, partial, updatedBy);
+      const res = storage.updateRecolteEntry(id, partial, updatedBy);
+      if (res.success) triggerUnifiedBackgroundSync('recolte');
+      return res;
     },
-    []
+    [triggerUnifiedBackgroundSync]
   );
 
   const deleteRecolte = useCallback((id: string) => {
-    return storage.deleteRecolteEntry(id);
-  }, []);
+    const res = storage.deleteRecolteEntry(id);
+    if (res?.success) triggerUnifiedBackgroundSync('recolte');
+    return res;
+  }, [triggerUnifiedBackgroundSync]);
 
   const syncRecolte = useCallback(async () => {
     return await storage.syncRecolteWithServer(effectiveCompanyId);
@@ -875,37 +870,37 @@ export function useAgriPointage() {
   const saveOuvrierDomaineAffectation = useCallback(
     (data: Parameters<typeof storage.saveOuvrierDomaineAffectation>[1]) => {
       const res = storage.saveOuvrierDomaineAffectation(effectiveCompanyId, data);
-      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('pointages');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const deleteOuvrierDomaineAffectation = useCallback(
     (id: string) => {
       const res = storage.deleteOuvrierDomaineAffectation(effectiveCompanyId, id);
-      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('pointages');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const addCaporalContractuelOuvrier = useCallback(
     (data: Parameters<typeof storage.addCaporalContractuelOuvrier>[1]) => {
       const res = storage.addCaporalContractuelOuvrier(effectiveCompanyId, data);
-      if (res.success) syncReferentielsQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('referentiels');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   const batchSimultaneousPointage = useCallback(
     (params: Parameters<typeof storage.batchSimultaneousPointage>[1]) => {
       const res = storage.batchSimultaneousPointage(effectiveCompanyId, params);
-      if (res.success) syncPointageQueueToSupabase().catch(() => {});
+      if (res.success) triggerUnifiedBackgroundSync('pointages');
       return res;
     },
-    [effectiveCompanyId]
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
   return {

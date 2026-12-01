@@ -37,6 +37,7 @@ import {
   classifySupabaseLoadErrors,
   createDefaultPaiementTariffs,
   exportPaiementExcel,
+  formatPaiementOuvrierId,
   isAdminPaiementAuthorized,
   loadPaiementExportHistory,
   loadPaiementTariffs,
@@ -227,10 +228,13 @@ async function runTests() {
       });
       assert.equal(res.rows[0].dureeTravaillee, c.expectedH);
       assert.equal(res.rows[0].remuneration, c.expectedDH);
+      assert.equal(res.rows[0].uniteMetrique, '', 'uniteMetrique vide sur journée normale');
+      assert.equal(res.rows[0].tarifExcep, '', 'tarifExcep vide sur journée normale');
+      assert.equal(res.rows[0].docId, `${DATE_TEST}_1-D2_1`, 'docId sans préfixe D002_');
       assert.equal(res.rows[0].quantiteMetrique, '', 'quantiteMetrique vide sur horaire');
       assert.equal(res.rows[0].quantite, '');
     }
-    console.log('✓ Test 1 OK : Journée normale 8h=95 DH & prorata (4h=47,50 | 3h=35,625 | 1h=11,875 | 0,5h=5,9375 | 7h=83,125)');
+    console.log('✓ Test 1 OK : Journée normale 8h=95 DH & prorata, unité/tarifExcep vides, docId sans préfixe DT');
   }
 
   // ---------------- TEST 2 : Stationnaire (100), Gardien (100), Ébourgeonnage D5 (150) ----------------
@@ -448,8 +452,12 @@ async function runTests() {
     assert.equal(wsPointage.getColumn(4).width, 29);
     assert.equal(wsPointage.rowCount, 3, '1 en-tête + 2 lignes réelles (ligne exemple supprimée, absent exclu)');
     assert.equal(wsPointage.getRow(2).height, 21);
+    assert.equal(wsPointage.getRow(2).getCell(1).value, `${DATE_TEST}_1-D2_1`, 'Colonne 1 sans préfixe D002_');
+    assert.equal(wsPointage.getRow(2).getCell(11).value, null, 'Colonne unité vide sur journée normale');
     assert.equal(wsPointage.getRow(2).getCell(18).value, 'BROUILLON');
+    assert.equal(wsPointage.getRow(2).getCell(20).value, null, 'Colonne tarifExcep vide sur journée normale');
     assert.equal(wsPointage.getRow(2).getCell(21).value, 95);
+    assert.equal(wsPointage.getRow(3).getCell(1).value, `${DATE_TEST}_5-D2_2`, 'Colonne 1 sans préfixe D005_');
     assert.equal(wsPointage.getRow(3).getCell(18).value, 'VALIDÉE');
     assert.equal(wsPointage.getRow(3).getCell(21).value, 150);
 
@@ -683,7 +691,7 @@ async function runTests() {
     console.log('✓ Test 10 OK : Multi-serres = TOUTES LES SERRES, 1 serre = code exact, 0 serre = vide + alerte');
   }
 
-  // ---------------- TEST 11 : Chariot & Transfert Caisse (400=95, 500=118.75, 600=142.50, 0=0) + Sync seuils ----------------
+  // ---------------- TEST 11 : Chariot & Transfert Caisse (PLATEAUX × 0.2375 DH pour toute quantité) + Sync seuils ----------------
   {
     const extTaches: Tache[] = [
       ...taches,
@@ -694,7 +702,8 @@ async function runTests() {
       { qty: 400, expected: 95 },
       { qty: 500, expected: 118.75 },
       { qty: 600, expected: 142.5 },
-      { qty: 250, expected: 95 },
+      { qty: 250, expected: 59.375 },
+      { qty: 200, expected: 47.5 },
       { qty: 0, expected: 0 },
     ];
     const baseTariffs = createDefaultPaiementTariffs();
@@ -724,8 +733,14 @@ async function runTests() {
         tariffs: baseTariffs,
         respectFrozenSnapshot: false,
       });
-      assert.equal(res.rows.find((r) => r.numeroOuvrier === 1)!.remuneration, tc.expected, `Chariot ${tc.qty} caisses`);
-      assert.equal(res.rows.find((r) => r.numeroOuvrier === 2)!.remuneration, tc.expected, `Transfert Caisse ${tc.qty} caisses`);
+      const chRow = res.rows.find((r) => r.numeroOuvrier === 1)!;
+      const tcRow = res.rows.find((r) => r.numeroOuvrier === 2)!;
+      assert.equal(chRow.uniteMetrique, 'PLATEAUX', `Chariot ${tc.qty} -> unité PLATEAUX`);
+      assert.equal(chRow.tarifExcep, 0.2375, `Chariot ${tc.qty} -> tarifExcep 0.2375`);
+      assert.equal(chRow.remuneration, tc.expected, `Chariot ${tc.qty} plateaux`);
+      assert.equal(tcRow.uniteMetrique, 'PLATEAUX', `Transfert Caisse ${tc.qty} -> unité PLATEAUX`);
+      assert.equal(tcRow.tarifExcep, 0.2375, `Transfert Caisse ${tc.qty} -> tarifExcep 0.2375`);
+      assert.equal(tcRow.remuneration, tc.expected, `Transfert Caisse ${tc.qty} plateaux`);
     }
 
     // Tester personnalisation et persistance Supabase des seuils Chariot / Transfert Caisse
@@ -812,11 +827,15 @@ async function runTests() {
     });
     const affChRow = affExplicitRes.rows.find((r) => r.numeroOuvrier === 1)!;
     const affTcRow = affExplicitRes.rows.find((r) => r.numeroOuvrier === 2)!;
-    assert.equal(affChRow.quantiteMetrique, 400, 'Chariot affectation 400 c. ne doit jamais doubler à 800');
+    assert.equal(affChRow.uniteMetrique, 'PLATEAUX');
+    assert.equal(affChRow.tarifExcep, 0.2375);
+    assert.equal(affChRow.quantiteMetrique, 400, 'Chariot affectation 400 plateaux ne doit jamais doubler à 800');
     assert.equal(affChRow.remuneration, 95);
-    assert.equal(affTcRow.quantiteMetrique, 500, 'Transfert Caisse affectation 500 c. ne doit jamais doubler à 1000');
+    assert.equal(affTcRow.uniteMetrique, 'PLATEAUX');
+    assert.equal(affTcRow.tarifExcep, 0.2375);
+    assert.equal(affTcRow.quantiteMetrique, 500, 'Transfert Caisse affectation 500 plateaux ne doit jamais doubler à 1000');
     assert.equal(affTcRow.remuneration, 118.75);
-    console.log('✓ Test 11 OK : Chariot & Transfert Caisse (400=95, 500=118.75, 600=142.50, 0=0) + seuils éditables & anti-doublon explicitCaisses');
+    console.log('✓ Test 11 OK : Chariot & Transfert Caisse (PLATEAUX × 0.2375 : 200=47.5, 250=59.375, 400=95, 500=118.75, 600=142.50, 0=0) + seuils éditables');
   }
 
   // ---------------- TEST 12 : Récolte horaires fixes 07:00–14:00 (0h pause, 7h) & blocage strict si caisses manquantes ----------------
@@ -1013,6 +1032,273 @@ async function runTests() {
     assert.equal(loadedOvr.ok, true);
     assert.equal(loadedOvr.varietyOverrides.rk_var_1, 'CERISE');
     console.log('✓ Test 13 OK : Règles personnalisées (ajout, modif, désactivation, snapshot immuable) & varietyOverride { choice }');
+  }
+
+  // ---------------- TEST 14 : Règles finales OuvrierID (-D2 fixe), DT (domaine réel) & Validation manuelle Ouvrier n°35 ----------------
+  {
+    assert.equal(formatPaiementOuvrierId(126, 'D5'), '126-D2');
+    assert.equal(formatPaiementOuvrierId('126-D5', 'D5'), '126-D2');
+    assert.equal(formatPaiementOuvrierId(60, 'D3'), '60-D2');
+    assert.equal(formatPaiementOuvrierId('60-D3', 'D3'), '60-D2');
+    assert.equal(formatPaiementOuvrierId(35, 'D5'), '35-D2');
+    assert.equal(formatPaiementOuvrierId('35-D5', 'D5'), '35-D2');
+
+    const dateR14 = '2026-11-25';
+    const extOuvriers: Ouvrier[] = [
+      ...ouvriers,
+      { id: 'ouv_126', company_id: COMPANY_ID, numero: 126, nom: 'Rachid D5', actif: true, createdAt: '' },
+      { id: 'ouv_60', company_id: COMPANY_ID, numero: 60, nom: 'Karim D3', actif: true, createdAt: '' },
+      { id: 'ouv_35', company_id: COMPANY_ID, numero: 35, nom: 'Hassan Spec 35', actif: true, createdAt: '' },
+    ];
+    const pointages: Pointage[] = [
+      { id: 'p_126', company_id: COMPANY_ID, ouvrier_id: 'ouv_126', numero_ouvrier: 126, date: dateR14, present: true, tache_id: 'tch_normal', domaine_id: 'dom_d5', serre_id: 'serre_d5_23', heure: '07:00', timestamp: 10 },
+      { id: 'p_60', company_id: COMPANY_ID, ouvrier_id: 'ouv_60', numero_ouvrier: 60, date: dateR14, present: true, tache_id: 'tch_ttt_d3', domaine_id: 'dom_d3', serre_id: 'serre_16', heure: '07:00', timestamp: 11 },
+      { id: 'p_35', company_id: COMPANY_ID, ouvrier_id: 'ouv_35', numero_ouvrier: 35, date: dateR14, present: true, tache_id: 'tch_normal', domaine_id: 'dom_d5', serre_id: 'serre_d5_23', heure: '07:00', timestamp: 12 },
+    ];
+    const affectations: any[] = [
+      { id: 'a_60', company_id: COMPANY_ID, ouvrier_id: 'ouv_60', numero_ouvrier: 60, tache_id: 'tch_ttt_d3', domaine_id: 'dom_d3', serre_id: 'serre_16', date: dateR14, heure_debut: '07:00', heure_fin: '13:00', dureeRep: 0, timestamp: 11 },
+    ];
+
+    // 1. Sans saisie/validation manuelle pour l'ouvrier n°35 -> export strictement bloqué
+    const previewUnvalidated = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR14,
+      ouvriers: extOuvriers,
+      taches,
+      domaines,
+      serres,
+      pointages,
+      affectations,
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      respectFrozenSnapshot: false,
+    });
+
+    const row126 = previewUnvalidated.rows.find((r) => r.numeroOuvrier === 126)!;
+    const row60 = previewUnvalidated.rows.find((r) => r.numeroOuvrier === 60)!;
+    const row35Unval = previewUnvalidated.rows.find((r) => r.numeroOuvrier === 35)!;
+
+    assert.equal(row126.ouvrierId, '126-D2');
+    assert.equal(row126.domaineShort, 'D5');
+    assert.equal(row126.DT, 'D005');
+    assert.equal(row126.remuneration, 95);
+
+    assert.equal(row60.ouvrierId, '60-D2');
+    assert.equal(row60.domaineShort, 'D3');
+    assert.equal(row60.DT, 'D003');
+    assert.equal(row60.remuneration, 96);
+
+    assert.equal(row35Unval.ouvrierId, '35-D2');
+    assert.equal(row35Unval.domaineShort, 'D5');
+    assert.equal(row35Unval.DT, 'D005');
+    assert.equal(row35Unval.requiresManualPaymentValidation, true);
+    assert.equal(row35Unval.manualPaymentBlocked, true);
+    assert.equal(row35Unval.remuneration, 0);
+    assert.equal(previewUnvalidated.blockedManualPaymentRowsCount, 1);
+
+    const blockedExpNoInput = await exportPaiementExcel({
+      companyId: COMPANY_ID,
+      preview: previewUnvalidated,
+      domaineFilter: 'ALL',
+      domaines,
+      currentUser: adminUser,
+      templateBuffer,
+      skipBrowserDownload: true,
+      persistSnapshot: false,
+    });
+    assert.equal(blockedExpNoInput.success, false, 'Export doit être bloqué sans validation manuelle de l ouvrier 35');
+
+    // 2. Montant saisi mais validation manuelle non encore confirmée (validated: false) -> toujours bloqué
+    const previewNotConfirmed = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR14,
+      ouvriers: extOuvriers,
+      taches,
+      domaines,
+      serres,
+      pointages,
+      affectations,
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      manualAmountOverrides: {
+        [row35Unval.rowKey]: { amount: 175, validated: false },
+      },
+      respectFrozenSnapshot: false,
+    });
+    assert.equal(previewNotConfirmed.blockedManualPaymentRowsCount, 1);
+    assert.equal(previewNotConfirmed.rows.find((r) => r.numeroOuvrier === 35)!.remuneration, 0);
+
+    // 3. Montant saisi + validation manuelle explicite (175 DH) -> débloqué & export Excel fidèle
+    const previewValidated = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR14,
+      ouvriers: extOuvriers,
+      taches,
+      domaines,
+      serres,
+      pointages,
+      affectations,
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      manualAmountOverrides: {
+        [row35Unval.rowKey]: { amount: 175, validated: true, validatedAt: '2026-11-25T10:00:00Z' },
+      },
+      respectFrozenSnapshot: false,
+    });
+    assert.equal(previewValidated.blockedManualPaymentRowsCount, 0);
+    const row35Val = previewValidated.rows.find((r) => r.numeroOuvrier === 35)!;
+    assert.equal(row35Val.manualPaymentBlocked, false);
+    assert.equal(row35Val.manualPaymentValidated, true);
+    assert.equal(row35Val.remuneration, 175);
+    assert.equal(previewValidated.grandTotalDH, 95 + 96 + 175);
+
+    const okExp14 = await exportPaiementExcel({
+      companyId: COMPANY_ID,
+      preview: previewValidated,
+      domaineFilter: 'ALL',
+      domaines,
+      currentUser: adminUser,
+      templateBuffer,
+      skipBrowserDownload: true,
+      persistSnapshot: false,
+    });
+    assert.equal(okExp14.success, true);
+
+    const wb14 = new ExcelJS.Workbook();
+    await wb14.xlsx.load(Buffer.from(okExp14.buffer!) as unknown as ArrayBuffer);
+    const ws14 = wb14.getWorksheet(PAIEMENT_SHEET_POINTAGE)!;
+    const excelRows14: Array<{ docId: string; ouvrierId: unknown; dt: unknown; remuneration: unknown }> = [];
+    for (let rIdx = 2; rIdx <= ws14.rowCount; rIdx++) {
+      const r = ws14.getRow(rIdx);
+      excelRows14.push({
+        docId: String(r.getCell(1).value || ''),
+        ouvrierId: r.getCell(3).value,
+        dt: r.getCell(5).value,
+        remuneration: r.getCell(21).value,
+      });
+    }
+    const r126Ex = excelRows14.find((x) => x.ouvrierId === '126-D2')!;
+    const r60Ex = excelRows14.find((x) => x.ouvrierId === '60-D2')!;
+    const r35Ex = excelRows14.find((x) => x.ouvrierId === '35-D2')!;
+    assert.ok(r126Ex.docId.startsWith(`${dateR14}_`), 'docId D5 sans préfixe D005_');
+    assert.ok(r60Ex.docId.startsWith(`${dateR14}_`), 'docId D3 sans préfixe D003_');
+    assert.ok(r35Ex.docId.startsWith(`${dateR14}_`), 'docId D5 35 sans préfixe D005_');
+    assert.equal(r126Ex.dt, 'D005');
+    assert.equal(r126Ex.remuneration, 95);
+    assert.equal(r60Ex.dt, 'D003');
+    assert.equal(r60Ex.remuneration, 96);
+    assert.equal(r35Ex.dt, 'D005');
+    assert.equal(r35Ex.remuneration, 175);
+    console.log('✓ Test 14 OK : OuvrierID fixe (-D2), DT réel conservé (D003/D005), docId sans préfixe DT & validation manuelle Ouvrier n°35');
+  }
+
+  // ---------------- TEST 15 : Corrections directes Export Paiement (caisses récolte standard, serre manquante, tâche & DT) ----------------
+  {
+    const dateR15 = '2026-11-26';
+    const extOuvriers15: Ouvrier[] = [
+      ...ouvriers,
+      { id: 'ouv_126', company_id: COMPANY_ID, numero: 126, nom: 'Rachid Fix', actif: true, createdAt: '' },
+    ];
+    const ptgs15: Pointage[] = [
+      { id: 'p15_1', company_id: COMPANY_ID, ouvrier_id: 'ouv_1', numero_ouvrier: 1, date: dateR15, present: true, tache_id: 'tch_rec_cerise', domaine_id: 'dom_d2', serre_id: 'serre_1', heure: '07:00', timestamp: 10 },
+      { id: 'p15_126', company_id: COMPANY_ID, ouvrier_id: 'ouv_126', numero_ouvrier: 126, date: dateR15, present: true, tache_id: 'tch_normal', domaine_id: 'dom_d2', serre_id: '', heure: '07:00', timestamp: 11 },
+    ];
+
+    const blockedPreview = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR15,
+      ouvriers: extOuvriers15,
+      taches,
+      domaines,
+      serres,
+      pointages: ptgs15,
+      affectations: [],
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      respectFrozenSnapshot: false,
+    });
+
+    assert.equal(blockedPreview.blockedMissingQuantityRowsCount, 1);
+    assert.equal(blockedPreview.blockedMissingQuantityWorkers.length, 1);
+    const ceriseBlockedRow = blockedPreview.rows.find((r) => r.numeroOuvrier === 1)!;
+    const missingSerreRow = blockedPreview.rows.find((r) => r.numeroOuvrier === 126)!;
+    assert.equal(ceriseBlockedRow.missingQuantityBlocked, true);
+    assert.equal(blockedPreview.blockedMissingQuantityWorkers[0].rowKey, ceriseBlockedRow.rowKey);
+    assert.equal(missingSerreRow.hasMissingSerre, true);
+    assert.equal(missingSerreRow.serreId, '');
+
+    // Correction directe des caisses sur Récolte Cerise + Serre/Tâche/Domaine sur ouvrier 126
+    const fixedPreview = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR15,
+      ouvriers: extOuvriers15,
+      taches,
+      domaines,
+      serres,
+      pointages: ptgs15,
+      affectations: [],
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      hoursOverrides: {
+        [ceriseBlockedRow.rowKey]: { caisses: 25 },
+        [missingSerreRow.rowKey]: {
+          serreId: 'serre_d5_23',
+          domaineId: 'dom_d5',
+          tacheId: 'tch_ebourg_d5',
+        },
+      },
+      respectFrozenSnapshot: false,
+    });
+
+    assert.equal(fixedPreview.blockedMissingQuantityRowsCount, 0);
+    const ceriseFixedRow = fixedPreview.rows.find((r) => r.numeroOuvrier === 1)!;
+    assert.equal(ceriseFixedRow.missingQuantityBlocked, false);
+    assert.equal(ceriseFixedRow.quantiteMetrique, 25);
+    assert.equal(ceriseFixedRow.remuneration, 95);
+
+    const row126Fixed = fixedPreview.rows.find((r) => r.numeroOuvrier === 126)!;
+    assert.equal(row126Fixed.ouvrierId, '126-D2', 'OuvrierID doit toujours garder le suffixe -D2');
+    assert.equal(row126Fixed.domaineShort, 'D5');
+    assert.equal(row126Fixed.DT, 'D005');
+    assert.equal(row126Fixed.hasMissingSerre, false);
+    assert.equal(row126Fixed.serreId, 'D5S23');
+    assert.equal(row126Fixed.remuneration, 150);
+
+    const exp15 = await exportPaiementExcel({
+      companyId: COMPANY_ID,
+      preview: fixedPreview,
+      domaineFilter: 'ALL',
+      domaines,
+      currentUser: adminUser,
+      templateBuffer,
+      skipBrowserDownload: true,
+      persistSnapshot: false,
+    });
+    assert.equal(exp15.success, true);
+    assert.equal(exp15.grandTotalDH, 95 + 150);
+
+    // Multi-serres via serreIds[] -> TOUTES LES SERRES + serreCodes conservés
+    const multiSerrePreview = buildPaiementRows({
+      companyId: COMPANY_ID,
+      dateIso: dateR15,
+      ouvriers: extOuvriers15,
+      taches,
+      domaines,
+      serres,
+      pointages: ptgs15,
+      affectations: [],
+      recoltes: [],
+      tariffs: createDefaultPaiementTariffs(),
+      hoursOverrides: {
+        [ceriseBlockedRow.rowKey]: { caisses: 25, serreIds: ['serre_1', 'serre_d5_23'] },
+      },
+      respectFrozenSnapshot: false,
+    });
+    const multiSerreRow = multiSerrePreview.rows.find((r) => r.numeroOuvrier === 1)!;
+    assert.equal(multiSerreRow.hasMissingSerre, false);
+    assert.equal(multiSerreRow.serreId, PAIEMENT_ALL_SERRES_LABEL);
+    assert.deepEqual(multiSerreRow.serreCodes, ['D002S1', 'D5S23']);
+    console.log('✓ Test 15 OK : Corrections directes Export Paiement (caisses Récolte standard, multi-serres, tâche & DT avec -D2 fixe)');
   }
 
   console.log('\nTOUS LES TESTS ISOLÉS PHASE 3 (EXPORT PAIEMENT EXCEL) SONT VALIDÉS À 100% !');

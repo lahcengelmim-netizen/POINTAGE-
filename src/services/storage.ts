@@ -120,11 +120,25 @@ function resolveEntityId(table: string, data: any): string {
   return '';
 }
 
+const READ_ONLY_ERROR_MSG = 'Accès refusé : le compte Lecteur est en mode consultation uniquement.';
+
+export function isCurrentUserReadOnly(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.CURRENT_USER);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return String(parsed?.role || '').trim().toLowerCase() === 'lecteur';
+  } catch {
+    return false;
+  }
+}
+
 export function addToPointageSyncQueue(
   table: string,
   data: any,
   action: 'upsert' | 'delete' = 'upsert'
 ) {
+  if (isCurrentUserReadOnly()) return;
   try {
     enqueueOutboxOp(OUTBOX_KEYS.POINTAGE, {
       table,
@@ -143,6 +157,7 @@ export function addToSyncQueue(
   data: any,
   action: 'upsert' | 'delete' = 'upsert'
 ) {
+  if (isCurrentUserReadOnly()) return;
   try {
     const targetQueue = resolveQueueForTable(table);
     enqueueOutboxOp(targetQueue, {
@@ -805,6 +820,9 @@ export function setActiveCompanyId(companyId: string): void {
 
 export function saveCompany(company: Partial<Company> & { nom: string }): Company {
   const list = getCompanies();
+  if (isCurrentUserReadOnly()) {
+    return list.find((c) => c.id === company.id) || list[0] || DEFAULT_COMPANY;
+  }
   const id = company.id || `cie_${Date.now()}`;
   const code = (company.code || company.nom.slice(0, 6)).toUpperCase().replace(/[^A-Z0-9]/g, '');
   const existingIdx = list.findIndex((c) => c.id === id);
@@ -865,6 +883,7 @@ export function getDefaultDomaineId(companyId?: string): string {
 }
 
 export function setDefaultDomaineId(id: string): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   safeSetItem(STORAGE_KEYS.DEFAULT_DOMAINE, id);
   notifyListeners();
@@ -876,6 +895,10 @@ export function saveDomaine(
 ): Domaine {
   initStorage();
   const targetCompanyId = (companyId || getActiveCompanyId()).trim();
+  if (isCurrentUserReadOnly()) {
+    const existing = getDomaines(targetCompanyId).find((d) => d.id === dom.id);
+    return existing || { id: dom.id || 'readonly', company_id: targetCompanyId, nom: dom.nom, ordre: dom.ordre || 1 };
+  }
   const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
   const all: Domaine[] = raw ? JSON.parse(raw) : [...DEFAULT_DOMAINES];
   const otherCompanies = all.filter(
@@ -913,6 +936,7 @@ export function saveDomaine(
 }
 
 export function updateDomainesOrder(domaines: Domaine[], companyId?: string): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   const targetCompanyId = (companyId || getActiveCompanyId()).trim();
   const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
@@ -934,6 +958,7 @@ export function deleteDomaine(
   id: string,
   companyId?: string
 ): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const targetCompanyId = (companyId || getActiveCompanyId()).trim();
   const raw = localStorage.getItem(STORAGE_KEYS.DOMAINES);
@@ -997,6 +1022,7 @@ export function saveOuvrier(
   companyId: string,
   ouvrierData: { id?: string; numero: number; nom: string; actif?: boolean; telephone?: string; updated_at?: string }
 ): SaveOuvrierResult {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   const allRaw = localStorage.getItem(STORAGE_KEYS.OUVRIERS);
   const all: Ouvrier[] = allRaw ? JSON.parse(allRaw) : [];
 
@@ -1047,6 +1073,7 @@ export function saveOuvrier(
 }
 
 export function toggleOuvrierActif(id: string): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.OUVRIERS);
   const all: Ouvrier[] = allRaw ? JSON.parse(allRaw) : [];
   const idx = all.findIndex((o) => o.id === id);
@@ -1059,6 +1086,7 @@ export function toggleOuvrierActif(id: string): void {
 }
 
 export function deleteOuvrier(id: string): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.OUVRIERS);
   let all: Ouvrier[] = allRaw ? JSON.parse(allRaw) : [];
   const target = all.find((o) => o.id === id);
@@ -1073,6 +1101,7 @@ export function bulkImportOuvriers(
   ouvriersAImporter: Array<{ numero: number; nom: string; telephone?: string }>,
   replaceList: boolean = false
 ): { addedCount: number; updatedCount: number; deactivatedCount: number } {
+  if (isCurrentUserReadOnly()) return { addedCount: 0, updatedCount: 0, deactivatedCount: 0 };
   initStorage();
   const allRaw = localStorage.getItem(STORAGE_KEYS.OUVRIERS);
   const all: Ouvrier[] = allRaw ? JSON.parse(allRaw) : [];
@@ -1169,6 +1198,7 @@ export function saveTache(
     ouvriers_autorises?: 'tous' | string[];
   }
 ): { success: boolean; tache?: Tache; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   const allRaw = localStorage.getItem(STORAGE_KEYS.TACHES);
   const all: Tache[] = allRaw ? JSON.parse(allRaw) : [];
 
@@ -1235,6 +1265,7 @@ export function saveTache(
 }
 
 export function deleteTache(id: string): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.TACHES);
   let all: Tache[] = allRaw ? JSON.parse(allRaw) : [];
   const target = all.find((t) => t.id === id);
@@ -1260,6 +1291,9 @@ export function bulkImportTaches(
   tasksToImport: Array<string | TaskImportItem>,
   replaceAll: boolean = false
 ): { added: number; updated: number; deactivated: number; total: number; errors: string[] } {
+  if (isCurrentUserReadOnly()) {
+    return { added: 0, updated: 0, deactivated: 0, total: getTaches(companyId).length, errors: [READ_ONLY_ERROR_MSG] };
+  }
   initStorage();
   const allRaw = localStorage.getItem(STORAGE_KEYS.TACHES);
   let all: Tache[] = allRaw ? JSON.parse(allRaw) : [];
@@ -1438,6 +1472,7 @@ export function addPointage(
   serreNom?: string | null,
   options?: AddPointageOptions
 ): AddPointageResult {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   const all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
 
@@ -1604,6 +1639,7 @@ export function updatePointage(
   pointageId: string,
   updates: { tache_id?: string | null; domaine_id?: string; serre_id?: string | null; serre_nom?: string | null }
 ): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   const all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
   const idx = all.findIndex((p) => p.id === pointageId);
@@ -1635,6 +1671,7 @@ export function updatePointageDomaine(pointageId: string, domaineId: string): vo
 }
 
 export function deletePointage(pointageId: string): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   let all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
   const target = all.find((p) => p.id === pointageId);
@@ -1678,6 +1715,7 @@ export function removeWorkerAffectationsForDate(
   ouvrierId: string,
   date: string
 ): number {
+  if (isCurrentUserReadOnly()) return 0;
   const rawAff = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
   let allAff: AffectationTache[] = rawAff ? JSON.parse(rawAff) : [];
   const removed = allAff.filter(
@@ -1708,6 +1746,7 @@ export function passerPointageEnAbsent(
   ouvrierId: string,
   date: string
 ): { success: boolean; tasksRemoved: number } {
+  if (isCurrentUserReadOnly()) return { success: false, tasksRemoved: 0 };
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   let all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
   const idx = all.findIndex(
@@ -1755,6 +1794,7 @@ export function passerPointageEnPresent(
   date: string,
   domaineId?: string
 ): { success: boolean } {
+  if (isCurrentUserReadOnly()) return { success: false };
   const allRaw = localStorage.getItem(STORAGE_KEYS.POINTAGES);
   let all: Pointage[] = allRaw ? JSON.parse(allRaw) : [];
   const idx = all.findIndex(
@@ -1847,6 +1887,7 @@ export function assignWorkerToTask(
   serreId?: string | null,
   serreNom?: string | null
 ): { success: boolean; error?: string; affectation?: AffectationTache } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   // RÈGLE : Un ouvrier absent ne peut pas être affecté à une tâche
   const pointages = getPointages(companyId, date);
@@ -1925,6 +1966,7 @@ export function updateAffectationTache(
     serreNom?: string | null;
   }
 ): { success: boolean; error?: string; affectation?: AffectationTache } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
   const all: AffectationTache[] = raw ? JSON.parse(raw) : [];
@@ -1973,6 +2015,7 @@ export function updateAffectationTache(
 }
 
 export function removeAffectationById(affectationId: string): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
   const all: AffectationTache[] = raw ? JSON.parse(raw) : [];
@@ -2007,6 +2050,7 @@ export function removeWorkerFromTask(
   ouvrierId: string,
   tacheId: string
 ): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.AFFECTATIONS);
   const all: AffectationTache[] = raw ? JSON.parse(raw) : [];
@@ -2071,6 +2115,10 @@ export function saveTacheSerreConfig(
     updated_at: Date.now(),
   };
 
+  if (isCurrentUserReadOnly()) {
+    return idx >= 0 ? all[idx] : nextConfig;
+  }
+
   if (idx >= 0) {
     all[idx] = nextConfig;
   } else {
@@ -2090,6 +2138,7 @@ export function updateTacheAffectationsSerres(
   serreIds: string[],
   serreNoms: string[]
 ): { success: boolean; updatedCount: number } {
+  if (isCurrentUserReadOnly()) return { success: false, updatedCount: 0 };
   initStorage();
   const uniqueIds = Array.from(new Set(serreIds.filter(Boolean)));
   const uniqueNoms = Array.from(new Set(serreNoms.filter(Boolean)));
@@ -2133,6 +2182,7 @@ export function setTaskWorkers(
   selectedOuvrierIds: string[],
   options?: { domaineId?: string; serreIds?: string[]; serreNoms?: string[] }
 ): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const pointages = getPointages(companyId, date);
   const pointageMap = new Map<string, Pointage>(pointages.map((p) => [p.ouvrier_id, p]));
@@ -2342,6 +2392,7 @@ export function saveHeureSupplementaire(
     updated_by_nom?: string | null;
   }
 ): AddHeureSuppResult {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const allRaw = localStorage.getItem(STORAGE_KEYS.HEURES_SUPP);
   const all: HeureSupplementaire[] = allRaw ? JSON.parse(allRaw) : [];
@@ -2439,6 +2490,7 @@ export function deleteHeureSupplementaire(
   id: string,
   options?: { skipQueue?: boolean }
 ): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.HEURES_SUPP);
   let all: HeureSupplementaire[] = allRaw ? JSON.parse(allRaw) : [];
   const target = all.find((h) => h.id === id);
@@ -2527,6 +2579,7 @@ export function saveTacheSupplementaire(
     updated_by_nom?: string | null;
   }
 ): { success: boolean; item?: TacheSupplementaire; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const allRaw = localStorage.getItem(STORAGE_KEYS.TACHES_SUPP);
   const all: TacheSupplementaire[] = allRaw ? JSON.parse(allRaw) : [];
@@ -2602,6 +2655,7 @@ export function deleteTacheSupplementaire(
   id: string,
   options?: { skipQueue?: boolean }
 ): void {
+  if (isCurrentUserReadOnly()) return;
   const allRaw = localStorage.getItem(STORAGE_KEYS.TACHES_SUPP);
   let all: TacheSupplementaire[] = allRaw ? JSON.parse(allRaw) : [];
   const target = all.find((t) => t.id === id);
@@ -2682,6 +2736,7 @@ export function saveGazoilConfig(
   partial: Partial<GazoilConfig>,
   options?: { skipQueue?: boolean }
 ): GazoilConfig {
+  if (isCurrentUserReadOnly()) return getGazoilConfig(companyId);
   initStorage();
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.GAZOIL_CONFIG);
@@ -2802,6 +2857,7 @@ export function addGazoilMouvement(
     remarque?: string;
   }
 ): { success: boolean; error?: string; mvt?: GazoilMouvement } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
 
   const quantite = Math.round(Number(mvt.quantite) * 100) / 100;
@@ -2854,6 +2910,7 @@ export function addGazoilMouvement(
 }
 
 export function deleteGazoilMouvement(companyId: string, id: string): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS);
   let all: GazoilMouvement[] = raw ? JSON.parse(raw) : [];
@@ -2895,12 +2952,15 @@ export interface BackupCounts {
   pointages: number;
   affectations: number;
   heuresSupplementaires: number;
+  tachesSupplementaires?: number;
   domaines: number;
   companies: number;
   gazoilMouvements: number;
   users?: number;
   serres?: number;
   recoltes?: number;
+  tacheSerres?: number;
+  ouvrierDomaineAffectations?: number;
 }
 
 export interface BackupValidationResult {
@@ -2923,12 +2983,15 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
     pointages: 0,
     affectations: 0,
     heuresSupplementaires: 0,
+    tachesSupplementaires: 0,
     domaines: 0,
     companies: 0,
     gazoilMouvements: 0,
     users: 0,
     serres: 0,
     recoltes: 0,
+    tacheSerres: 0,
+    ouvrierDomaineAffectations: 0,
   };
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -3057,6 +3120,22 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
     defaultCounts.recoltes = obj.recoltes.length;
   }
 
+  if ('tachesSupplementaires' in obj && obj.tachesSupplementaires !== undefined && Array.isArray(obj.tachesSupplementaires)) {
+    defaultCounts.tachesSupplementaires = obj.tachesSupplementaires.length;
+  }
+
+  if ('tacheSerres' in obj && obj.tacheSerres !== undefined && Array.isArray(obj.tacheSerres)) {
+    defaultCounts.tacheSerres = obj.tacheSerres.length;
+  }
+
+  if (
+    'ouvrierDomaineAffectations' in obj &&
+    obj.ouvrierDomaineAffectations !== undefined &&
+    Array.isArray(obj.ouvrierDomaineAffectations)
+  ) {
+    defaultCounts.ouvrierDomaineAffectations = obj.ouvrierDomaineAffectations.length;
+  }
+
   return {
     valid: true,
     schemaVersion: (obj.schemaVersion as number | string) || (obj.version as string) || '1.0',
@@ -3069,13 +3148,20 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
 export function exportBackupJSON(): string {
   initStorage();
   const now = new Date().toISOString();
-  safeSetItem(STORAGE_KEYS.LAST_BACKUP_DATE, now);
+  if (!isCurrentUserReadOnly()) {
+    safeSetItem(STORAGE_KEYS.LAST_BACKUP_DATE, now);
+  }
 
   const ouvriers = JSON.parse(localStorage.getItem(STORAGE_KEYS.OUVRIERS) || '[]');
   const taches = JSON.parse(localStorage.getItem(STORAGE_KEYS.TACHES) || '[]');
   const pointages = JSON.parse(localStorage.getItem(STORAGE_KEYS.POINTAGES) || '[]');
   const affectations = JSON.parse(localStorage.getItem(STORAGE_KEYS.AFFECTATIONS) || '[]');
+  const tacheSerres = JSON.parse(localStorage.getItem(STORAGE_KEYS.TACHE_SERRES) || '[]');
+  const ouvrierDomaineAffectations = JSON.parse(
+    localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS) || '[]'
+  );
   const heuresSupplementaires = JSON.parse(localStorage.getItem(STORAGE_KEYS.HEURES_SUPP) || '[]');
+  const tachesSupplementaires = JSON.parse(localStorage.getItem(STORAGE_KEYS.TACHES_SUPP) || '[]');
   const domaines = JSON.parse(localStorage.getItem(STORAGE_KEYS.DOMAINES) || '[]');
   const companies = JSON.parse(localStorage.getItem(STORAGE_KEYS.COMPANIES) || '[]');
   const gazoilMouvements = JSON.parse(localStorage.getItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS) || '[]');
@@ -3085,18 +3171,27 @@ export function exportBackupJSON(): string {
   const users = JSON.parse(localStorage.getItem(STORAGE_KEYS.USERS) || '[]');
   const serres = JSON.parse(localStorage.getItem(STORAGE_KEYS.SERRES) || '[]');
   const recoltes = JSON.parse(localStorage.getItem(STORAGE_KEYS.RECOLTE) || '[]');
+  const stockSynthese = JSON.parse(localStorage.getItem('agripointage_stock_synthese_v1') || '{}');
+  const stockMouvements = JSON.parse(localStorage.getItem('agripointage_stock_mouvements_v1') || '{}');
+  const contractuelsContrats = JSON.parse(localStorage.getItem('agripointage_contractuels_contrats_v1') || '[]');
+  const contractuelsOuvriers = JSON.parse(localStorage.getItem('agripointage_contractuels_ouvriers_v1') || '[]');
+  const contractuelsPointages = JSON.parse(localStorage.getItem('agripointage_contractuels_pointages_v1') || '[]');
+  const contractuelsActivites = JSON.parse(localStorage.getItem('agripointage_contractuels_activites_v1') || '[]');
 
   const data = {
     app: 'Lahcen Pointeur',
-    schemaVersion: 3,
-    version: '3.0',
+    schemaVersion: 4,
+    version: '4.0',
     exportedAt: now,
     summary: {
       ouvriers: ouvriers.length,
       taches: taches.length,
       pointages: pointages.length,
       affectations: affectations.length,
+      tacheSerres: tacheSerres.length,
+      ouvrierDomaineAffectations: ouvrierDomaineAffectations.length,
       heuresSupplementaires: heuresSupplementaires.length,
+      tachesSupplementaires: tachesSupplementaires.length,
       domaines: domaines.length,
       companies: companies.length,
       gazoilMouvements: gazoilMouvements.length,
@@ -3112,12 +3207,21 @@ export function exportBackupJSON(): string {
     taches,
     pointages,
     affectations,
+    tacheSerres,
+    ouvrierDomaineAffectations,
     heuresSupplementaires,
+    tachesSupplementaires,
     gazoilConfig,
     gazoilMouvements,
     users,
     serres,
     recoltes,
+    stockSynthese,
+    stockMouvements,
+    contractuelsContrats,
+    contractuelsOuvriers,
+    contractuelsPointages,
+    contractuelsActivites,
     lastBackupDate: now,
   };
   notifyListeners();
@@ -3129,6 +3233,7 @@ export function getLastBackupDate(): string | null {
 }
 
 export function recordBackupDate(): void {
+  if (isCurrentUserReadOnly()) return;
   safeSetItem(STORAGE_KEYS.LAST_BACKUP_DATE, new Date().toISOString());
   notifyListeners();
 }
@@ -3143,6 +3248,9 @@ export function importBackupJSON(jsonStr: string): {
   message: string;
   counts?: BackupCounts;
 } {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, message: READ_ONLY_ERROR_MSG };
+  }
   // 1. Validation initiale sans toucher au stockage
   let parsed: unknown;
   try {
@@ -3181,12 +3289,21 @@ export function importBackupJSON(jsonStr: string): {
     if (data.taches !== undefined) safeSetItem(STORAGE_KEYS.TACHES, JSON.stringify(data.taches));
     if (data.pointages !== undefined) safeSetItem(STORAGE_KEYS.POINTAGES, JSON.stringify(data.pointages));
     if (data.affectations !== undefined) safeSetItem(STORAGE_KEYS.AFFECTATIONS, JSON.stringify(data.affectations));
+    if (data.tacheSerres !== undefined) safeSetItem(STORAGE_KEYS.TACHE_SERRES, JSON.stringify(data.tacheSerres));
+    if (data.ouvrierDomaineAffectations !== undefined) safeSetItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, JSON.stringify(data.ouvrierDomaineAffectations));
     if (data.heuresSupplementaires !== undefined) safeSetItem(STORAGE_KEYS.HEURES_SUPP, JSON.stringify(data.heuresSupplementaires));
+    if (data.tachesSupplementaires !== undefined) safeSetItem(STORAGE_KEYS.TACHES_SUPP, JSON.stringify(data.tachesSupplementaires));
     if (data.gazoilConfig !== undefined) safeSetItem(STORAGE_KEYS.GAZOIL_CONFIG, JSON.stringify(data.gazoilConfig));
     if (data.gazoilMouvements !== undefined) safeSetItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS, JSON.stringify(data.gazoilMouvements));
     if (data.users !== undefined) safeSetItem(STORAGE_KEYS.USERS, JSON.stringify(data.users));
     if (data.serres !== undefined) safeSetItem(STORAGE_KEYS.SERRES, JSON.stringify(data.serres));
     if (data.recoltes !== undefined) safeSetItem(STORAGE_KEYS.RECOLTE, JSON.stringify(data.recoltes));
+    if (data.stockSynthese !== undefined) safeSetItem('agripointage_stock_synthese_v1', JSON.stringify(data.stockSynthese));
+    if (data.stockMouvements !== undefined) safeSetItem('agripointage_stock_mouvements_v1', JSON.stringify(data.stockMouvements));
+    if (data.contractuelsContrats !== undefined) safeSetItem('agripointage_contractuels_contrats_v1', JSON.stringify(data.contractuelsContrats));
+    if (data.contractuelsOuvriers !== undefined) safeSetItem('agripointage_contractuels_ouvriers_v1', JSON.stringify(data.contractuelsOuvriers));
+    if (data.contractuelsPointages !== undefined) safeSetItem('agripointage_contractuels_pointages_v1', JSON.stringify(data.contractuelsPointages));
+    if (data.contractuelsActivites !== undefined) safeSetItem('agripointage_contractuels_activites_v1', JSON.stringify(data.contractuelsActivites));
     if (data.lastBackupDate !== undefined && typeof data.lastBackupDate === 'string') {
       safeSetItem(STORAGE_KEYS.LAST_BACKUP_DATE, data.lastBackupDate);
     } else {
@@ -3235,6 +3352,7 @@ export function importBackupJSON(jsonStr: string): {
 }
 
 export function resetAllDataToDefault(): void {
+  if (isCurrentUserReadOnly()) return;
   safeSetItem(STORAGE_KEYS.COMPANIES, JSON.stringify([DEFAULT_COMPANY]));
   safeSetItem(STORAGE_KEYS.ACTIVE_COMPANY, DEFAULT_COMPANY.id);
   safeSetItem(STORAGE_KEYS.DOMAINES, JSON.stringify(DEFAULT_DOMAINES));
@@ -3253,6 +3371,7 @@ export function resetAllDataToDefault(): void {
  * Effacement complet et irréversible de toutes les données locales
  */
 export function clearAllDataPermanently(): void {
+  if (isCurrentUserReadOnly()) return;
   localStorage.removeItem(STORAGE_KEYS.OUVRIERS);
   localStorage.removeItem(STORAGE_KEYS.TACHES);
   localStorage.removeItem(STORAGE_KEYS.POINTAGES);
@@ -3312,6 +3431,7 @@ export async function saveUser(data: {
   actif?: boolean;
   telephone?: string;
 }): Promise<{ success: boolean; error?: string; user?: UserAccount }> {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const usernameClean = data.username.trim().toLowerCase();
   const nomClean = data.nom.trim();
@@ -3388,6 +3508,7 @@ export async function saveUser(data: {
 }
 
 export function toggleUserActif(id: string): { success: boolean; error?: string; actif?: boolean } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   if (id === 'usr_admin') {
     return { success: false, error: 'Impossible de désactiver le compte administrateur principal.' };
   }
@@ -3403,6 +3524,7 @@ export function toggleUserActif(id: string): { success: boolean; error?: string;
 }
 
 export function deleteUser(id: string): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   if (id === 'usr_admin') {
     return { success: false, error: 'Impossible de supprimer le compte administrateur principal.' };
   }
@@ -3596,6 +3718,7 @@ export function saveSerre(
   companyId: string,
   data: { id?: string; code: string; nom: string; actif?: boolean; domaine_id?: string | null }
 ): { success: boolean; error?: string; serre?: Serre } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const codeClean = data.code.trim().toUpperCase();
   const nomClean = data.nom.trim();
@@ -3664,6 +3787,7 @@ export function saveSerre(
 }
 
 export function deleteSerre(id: string): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.SERRES);
   let all: Serre[] = raw ? JSON.parse(raw) : [];
@@ -3676,6 +3800,7 @@ export function deleteSerre(id: string): { success: boolean; error?: string } {
 }
 
 export function toggleSerreActif(id: string): void {
+  if (isCurrentUserReadOnly()) return;
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.SERRES);
   const all: Serre[] = raw ? JSON.parse(raw) : [];
@@ -3745,6 +3870,9 @@ export function addRecolteEntries(
   }>,
   author: { id: string; nom: string }
 ): { success: boolean; error?: string; code?: string; count: number; added: RecolteEntry[] } {
+  if (isCurrentUserReadOnly()) {
+    return { success: false, error: READ_ONLY_ERROR_MSG, count: 0, added: [] };
+  }
   initStorage();
 
   if (!entries || entries.length === 0) {
@@ -3874,6 +4002,7 @@ export function updateRecolteEntry(
   },
   updatedBy: { id: string; nom: string }
 ): { success: boolean; error?: string; entry?: RecolteEntry } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.RECOLTE);
   const all: RecolteEntry[] = raw ? JSON.parse(raw) : [];
@@ -3919,6 +4048,7 @@ export function updateRecolteEntry(
 }
 
 export function deleteRecolteEntry(id: string): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.RECOLTE);
   let all: RecolteEntry[] = raw ? JSON.parse(raw) : [];
@@ -4283,6 +4413,7 @@ export function reconcileGazoilMouvementsFromRemote(
 // ------------------------- SYNCHRONISATION MULTI-APPAREILS (SERVEUR / PWA) -------------------------
 
 function queuePendingSync(entries: RecolteEntry[]): void {
+  if (isCurrentUserReadOnly()) return;
   try {
     migrateLegacySyncQueue();
     for (const e of entries) {
@@ -4326,6 +4457,36 @@ export async function syncRecolteWithServer(
       return { success: false, syncedCount: 0, receivedCount: 0, error: 'Session authentifiée requise' };
     }
 
+    const apiPrefix = options?.baseUrl || '';
+
+    // Mode consultation strict : le rôle lecteur ne pousse jamais vers /api/recolte/sync (POST)
+    // et se contente d'une lecture GET /api/recolte de son entreprise.
+    if (isCurrentUserReadOnly()) {
+      const getRes = await fetch(`${apiPrefix}/api/recolte`, {
+        method: 'GET',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'x-company-id': companyId,
+        },
+      });
+      if (!getRes.ok) {
+        const errText = await getRes.text().catch(() => '');
+        return {
+          success: false,
+          syncedCount: 0,
+          receivedCount: 0,
+          error: errText || `HTTP ${getRes.status}`,
+          statusCode: getRes.status,
+        };
+      }
+      const getData = await getRes.json();
+      const entries: RecolteEntry[] = Array.isArray(getData.entries) ? getData.entries : [];
+      if (entries.length > 0) {
+        reconcileRecoltesFromRemote(companyId, entries);
+      }
+      return { success: true, syncedCount: 0, receivedCount: entries.length };
+    }
+
     const allOps = getOutboxOps(OUTBOX_KEYS.RECOLTE);
     const scopedOps = allOps.filter(
       (op) => op.table === 'recolte_entries' && (!op.companyId || op.companyId === companyId)
@@ -4337,7 +4498,6 @@ export async function syncRecolteWithServer(
       .filter((op) => op.action === 'delete' && op.entityId)
       .map((op) => op.entityId);
 
-    const apiPrefix = options?.baseUrl || '';
     const response = await fetch(`${apiPrefix}/api/recolte/sync`, {
       method: 'POST',
       headers: {
@@ -4480,6 +4640,7 @@ export function saveOuvrierDomaineAffectation(
     created_by_nom?: string | null;
   }
 ): { success: boolean; affectation?: OuvrierDomaineAffectation; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const ouvrier = getOuvriers(companyId).find((o) => o.id === data.ouvrier_id);
   if (!ouvrier) {
@@ -4582,6 +4743,7 @@ export function deleteOuvrierDomaineAffectation(
   companyId: string,
   id: string
 ): { success: boolean } {
+  if (isCurrentUserReadOnly()) return { success: false };
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS);
   const all: OuvrierDomaineAffectation[] = raw ? JSON.parse(raw) : [];
@@ -4637,6 +4799,7 @@ export function addCaporalContractuelOuvrier(
   companyId: string,
   data: { nom: string; numero?: number; telephone?: string; notes?: string }
 ): SaveOuvrierResult {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
   const nomClean = data.nom.trim();
   if (!nomClean) {
@@ -4690,6 +4853,18 @@ export function batchSimultaneousPointage(
     author?: { id?: string | null; nom?: string | null; role?: string | null };
   }
 ): BatchSimultaneousPointageResult {
+  if (isCurrentUserReadOnly()) {
+    return {
+      success: false,
+      createdCount: 0,
+      affectationsAddedCount: 0,
+      skippedCount: 0,
+      pointages: [],
+      affectations: [],
+      skippedDetails: [],
+      error: READ_ONLY_ERROR_MSG,
+    };
+  }
   initStorage();
   const { date, domaineId, serreIds = [], serreNoms = [], tacheId = null, prix = null, workers, author } = params;
 

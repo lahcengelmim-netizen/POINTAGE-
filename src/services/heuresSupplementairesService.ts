@@ -51,6 +51,8 @@ async function getAuthHeaders(overrides?: { accessToken?: string; companyId?: st
     const user = storage.getCurrentUser();
     if (user?.role === 'lecteur') {
       headers['Authorization'] = 'Bearer dev_lecteur_token';
+    } else if (user?.role === 'caporal_contractuel' || user?.module_attribue === 'caporal_contractuel') {
+      headers['Authorization'] = 'Bearer dev_caporal_contractuel_v2_token';
     } else if (user?.role === 'caporal_contractuelles' || user?.module_attribue === 'contractuelles') {
       headers['Authorization'] = 'Bearer dev_caporal_contractuel_token';
     } else if (user?.role === 'caporal') {
@@ -148,6 +150,9 @@ export async function createHeureSupplementaireServer(data: {
   remuneration?: number | null;
   montant_total?: number | null;
 }): Promise<{ success: boolean; item?: HeureSupplementaire; error?: string; offlineQueued?: boolean }> {
+  if (storage.isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = storage.getCurrentUser()?.company_id || storage.getActiveCompanyId();
   let lastStatus: number | undefined;
   try {
@@ -253,6 +258,9 @@ export async function updateHeureSupplementaireServer(
     montant_total?: number | null;
   }
 ): Promise<{ success: boolean; item?: HeureSupplementaire; error?: string; offlineQueued?: boolean }> {
+  if (storage.isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = storage.getCurrentUser()?.company_id || storage.getActiveCompanyId();
   let lastStatus: number | undefined;
   try {
@@ -321,6 +329,9 @@ export async function updateHeureSupplementaireServer(
 export async function deleteHeureSupplementaireServer(
   id: string
 ): Promise<{ success: boolean; error?: string; offlineQueued?: boolean }> {
+  if (storage.isCurrentUserReadOnly()) {
+    return { success: false, error: 'Action interdite en mode lecture seule.' };
+  }
   const companyId = storage.getCurrentUser()?.company_id || storage.getActiveCompanyId();
   let lastStatus: number | undefined;
   try {
@@ -363,6 +374,9 @@ export async function flushHeuresSupplementairesQueue(options?: {
   ignoreNavigatorOnline?: boolean;
 }): Promise<{ syncedCount: number; failedCount: number; errors: string[] }> {
   const summary = { syncedCount: 0, failedCount: 0, errors: [] as string[] };
+  if (storage.isCurrentUserReadOnly()) {
+    return summary;
+  }
   if (!options?.ignoreNavigatorOnline && typeof navigator !== 'undefined' && navigator.onLine === false) {
     return summary;
   }

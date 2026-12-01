@@ -68,6 +68,7 @@ interface EcranTachesProps {
   onRemoveWorkerFromTask: (ouvrierId: string, tacheId: string) => void;
   onNavigateToPointage: () => void;
   selectedDate: string;
+  isReadOnly?: boolean;
 }
 
 function normalize(str: string): string {
@@ -126,6 +127,7 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
   onRemoveWorkerFromTask,
   onNavigateToPointage,
   selectedDate,
+  isReadOnly = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTask, setSelectedTask] = useState<Tache | null>(null);
@@ -363,6 +365,7 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
   // ---------------- ACTIONS ----------------
 
   const handleOpenAssignTask = (tache: Tache) => {
+    if (isReadOnly) return;
     const resolved = resolvedSerresByTask.get(tache.id);
     const initialDomId = resolved?.domaineId || defaultDomaineId || 'dom_d2';
     const domainSerres = getSerresForDomaine(serres, initialDomId, domaines);
@@ -427,7 +430,7 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
   };
 
   const handleSaveTaskAndSerres = () => {
-    if (!selectedTask) return;
+    if (isReadOnly || !selectedTask) return;
 
     const validSerreIds = selectedSerresObjects.map((s) => s.id);
     const validSerreNoms = selectedSerresObjects.map((s) => s.nom);
@@ -516,13 +519,19 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
         </div>
 
         {presentsAujourdhui.length === 0 ? (
-          <button
-            type="button"
-            onClick={onNavigateToPointage}
-            className="text-xs bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold px-2.5 py-1.5 rounded-xl transition cursor-pointer"
-          >
-            Pointer d'abord ➔
-          </button>
+          !isReadOnly ? (
+            <button
+              type="button"
+              onClick={onNavigateToPointage}
+              className="text-xs bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold px-2.5 py-1.5 rounded-xl transition cursor-pointer"
+            >
+              Pointer d'abord ➔
+            </button>
+          ) : (
+            <span className="text-xs font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-lg">
+              Aucun pointage
+            </span>
+          )
         ) : (
           <span className="text-xs font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-lg">
             Pointage actif
@@ -563,8 +572,8 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
         </div>
       </div>
 
-      {/* VUE D'AFFECTATION POUR UNE TÂCHE SÉLECTIONNÉE */}
-      {selectedTask ? (
+      {/* VUE D'AFFECTATION POUR UNE TÂCHE SÉLECTIONNÉE (ADMIN UNIQUEMENT) */}
+      {selectedTask && !isReadOnly ? (
         <div className="bg-white rounded-3xl border-2 border-emerald-600 p-4 shadow-xl space-y-4 animate-in fade-in">
           {/* En-tête de la tâche choisie */}
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -961,14 +970,16 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleOpenAssignTask(tache)}
-                      className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs px-3 py-1.5 rounded-xl shadow-xs transition flex items-center gap-1 shrink-0 cursor-pointer"
-                    >
-                      <span>Affecter</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
+                    {!isReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAssignTask(tache)}
+                        className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs px-3 py-1.5 rounded-xl shadow-xs transition flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <span>Affecter</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
 
                   {/* Serres sélectionnées pour cette tâche */}
@@ -1012,14 +1023,16 @@ export const EcranTaches: React.FC<EcranTachesProps> = ({
                         >
                           <span className="text-emerald-700 font-black">#{w.numero}</span>
                           <span className="truncate max-w-[110px]">{w.nom}</span>
-                          <button
-                            type="button"
-                            onClick={() => handleTriggerRemove(w.ouvrierId, tache.id, w.numero, w.nom)}
-                            className="text-slate-400 hover:text-red-600 p-0.5 transition cursor-pointer"
-                            title="Retirer de cette tâche"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
+                          {!isReadOnly && (
+                            <button
+                              type="button"
+                              onClick={() => handleTriggerRemove(w.ouvrierId, tache.id, w.numero, w.nom)}
+                              className="text-slate-400 hover:text-red-600 p-0.5 transition cursor-pointer"
+                              title="Retirer de cette tâche"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>

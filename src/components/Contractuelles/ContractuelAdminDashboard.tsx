@@ -9,6 +9,7 @@
  */
 
 import React, { useState, useEffect, useMemo } from 'react';
+import * as XLSX from 'xlsx';
 import {
   Filter,
   FileSpreadsheet,
@@ -28,6 +29,7 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  Repeat,
 } from 'lucide-react';
 import {
   ContractuelOuvrier,
@@ -35,6 +37,8 @@ import {
   ContractuelPointage,
   ContractuelActivite,
   Domaine,
+  QuinzaineCode,
+  RoulementDeductionMode,
   Serre,
   UserAccount,
   StatutValidationContractuel,
@@ -45,13 +49,19 @@ import {
   getContractuelPointages,
   validateContractuelPointage,
   validateContractuelPointagesBatch,
-  exportContractuellesExcel,
   syncPendingContractuelPointages,
   getPendingContractuelPointagesCount,
 } from '../../services/contractuelService';
 import { subscribeContractuelsRealtime } from '../../services/supabaseSync';
 import { getSerresForDomaine } from '../../services/storage';
+import { hydrateContractuelOuvrier, hydrateContractuelPointage } from '../../utils/contractuelMeta';
 import {
+  computePerSerreDetailedBreakdown,
+  computeRoulementQuinzaineSummary,
+  getQuinzaineBounds,
+} from '../../utils/contractuelRoulementEngine';
+import {
+  buildContractuellesWorkbook,
   formatDurationLabel,
   getOfficialPointageMontant,
   getProposedPointageMontant,
@@ -105,12 +115,25 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
     'ALL' | StatutValidationContractuel
   >('ALL');
   const [onlyModifiedTarif, setOnlyModifiedTarif] = useState<boolean>(false);
-  const [periodPreset, setPeriodPreset] = useState<'today' | 'week' | 'month' | 'custom'>('month');
+  const [periodPreset, setPeriodPreset] = useState<
+    'today' | 'week' | 'month' | 'q1' | 'q2' | 'custom'
+  >('month');
+  const [quinzaineMonth, setQuinzaineMonth] = useState<string>(() => todayStr.slice(0, 7));
+  const [deductionMode, setDeductionMode] = useState<RoulementDeductionMode>(
+    'DEDUCTION_BASE_QUINZAINE'
+  );
+  const [includeUnvalidatedInDetails, setIncludeUnvalidatedInDetails] = useState<boolean>(false);
+  const [expandedRoulementWorkerIds, setExpandedRoulementWorkerIds] = useState<
+    Record<string, boolean>
+  >({});
 
-  // Onglets de vue : validation prioritaire
+  const isCaporalViewer =
+    currentUser.role === 'caporal_contractuelles' || currentUser.module_attribue === 'contractuelles';
+
+  // Onglets de vue : validation prioritaire (Admin) ou Par Serre & Tâches (Caporal)
   const [activeTab, setActiveTab] = useState<
-    'validation' | 'synthese' | 'serres' | 'ouvriers' | 'journal'
-  >('validation');
+    'validation' | 'roulement' | 'serres' | 'ouvriers' | 'synthese' | 'journal'
+  >(isCaporalViewer ? 'serres' : 'validation');
 
   // Données
   const [ouvriers, setOuvriers] = useState<ContractuelOuvrier[]>([]);
@@ -190,8 +213,8 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
         getContractuelContrats(),
       ]);
 
-      if (ouvRes.success) setOuvriers(ouvRes.ouvriers);
-      if (ptgRes.success) setPointages(ptgRes.pointages);
+      if (ouvRes.success) setOuvriers(ouvRes.ouvriers.map((o) => hydrateContractuelOuvrier(o)));
+      if (ptgRes.success) setPointages(ptgRes.pointages.map((p) => hydrateContractuelPointage(p)));
       if (cRes.success) setContrats(cRes.contrats);
       setFromCache(Boolean(ptgRes.fromCache || ouvRes.fromCache));
       setPendingSyncCount(getPendingContractuelPointagesCount());
@@ -216,7 +239,7 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
     return Array.from(set).sort();
   }, [pointages]);
 
-  const handleApplyPreset = (preset: 'today' | 'week' | 'month') => {
+  const handleApplyPreset = (preset: 'today' | 'week' | 'month' | 'q1' | 'q2') => {
     setPeriodPreset(preset);
     const now = new Date();
     const today = now.toISOString().split('T')[0];
@@ -234,6 +257,11 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
       d.setDate(d.getDate() - 29);
       setStartDate(d.toISOString().split('T')[0]);
       setEndDate(today);
+    } else if (preset === 'q1' || preset === 'q2') {
+      const qCode: QuinzaineCode = preset === 'q1' ? 'Q1' : 'Q2';
+      const bounds = getQuinzaineBounds(quinzaineMonth, qCode);
+      setStartDate(bounds.startDate);
+      setEndDate(bounds.endDate);
     }
   };
 
@@ -500,6 +528,104 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
     );
   }, [filteredPointages]);
 
+  // Moteur Roulement Quinzaine & Détail Serres par Tâche
+  const scopedOuvriers = useMemo(() => {
+    return ouvriers.filter((o) => {
+      if (selectedDomaineId !== 'ALL' && o.domaine_id !== selectedDomaineId) return false;
+      if (selectedOuvrierId !== 'ALL' && o.id !== selectedOuvrierId) return false;
+      return true;
+    });
+  }, [ouvriers, selectedDomaineId, selectedOuvrierId]);
+
+  const roulementSummaries = useMemo(() => {
+    return computeRoulementQuinzaineSummary({
+      ouvriers: scopedOuvriers,
+      pointages: filteredPointages,
+      domaines,
+      serres,
+      startDate,
+      endDate,
+      deductionMode,
+      includeUnvalidated: includeUnvalidatedInDetails,
+    });
+  }, [
+    scopedOuvriers,
+    filteredPointages,
+    domaines,
+    serres,
+    startDate,
+    endDate,
+    deductionMode,
+    includeUnvalidatedInDetails,
+  ]);
+
+  const serreDetailedList = useMemo(() => {
+    const all = computePerSerreDetailedBreakdown({
+      ouvriers: scopedOuvriers,
+      pointages: filteredPointages,
+      domaines,
+      serres,
+      startDate,
+      endDate,
+      deductionMode,
+      includeUnvalidated: includeUnvalidatedInDetails,
+    });
+    return all.filter((s) => {
+      if (selectedDomaineId !== 'ALL' && s.domaineId !== selectedDomaineId) return false;
+      if (selectedSerreId !== 'ALL' && s.serreId !== selectedSerreId) return false;
+      return true;
+    });
+  }, [
+    scopedOuvriers,
+    filteredPointages,
+    domaines,
+    serres,
+    startDate,
+    endDate,
+    deductionMode,
+    includeUnvalidatedInDetails,
+    selectedDomaineId,
+    selectedSerreId,
+  ]);
+
+  const serreTotalsBar = useMemo(() => {
+    const totalBrut = roundAmount(
+      serreDetailedList.reduce(
+        (s, item) => s + item.tasks.reduce((ts, t) => ts + t.totalBrut, 0),
+        0
+      )
+    );
+    const totalDeduit = roundAmount(
+      serreDetailedList.reduce(
+        (s, item) => s + item.tasks.reduce((ts, t) => ts + t.totalDeductions, 0),
+        0
+      )
+    );
+    const totalNetSerres = roundAmount(
+      serreDetailedList.reduce((s, item) => s + item.totalCoutSerre, 0)
+    );
+    return { totalBrut, totalDeduit, totalNetSerres };
+  }, [serreDetailedList]);
+
+  const roulementTotalsBar = useMemo(() => {
+    return {
+      titulairesCount: roulementSummaries.length,
+      joursRemplaces: roulementSummaries.reduce((s, r) => s + r.joursAbsentsRemplaces, 0),
+      totalBrutBase: roundAmount(
+        roulementSummaries.reduce((s, r) => s + r.montantBrutBase, 0)
+      ),
+      totalDeduit: roundAmount(
+        roulementSummaries.reduce((s, r) => s + r.totalChargeRemplacementDeduit, 0)
+      ),
+      totalNetTitulaires: roundAmount(
+        roulementSummaries.reduce((s, r) => s + r.montantNetTitulaire, 0)
+      ),
+      totalPayeRemplacants: roundAmount(
+        roulementSummaries.reduce((s, r) => s + r.totalPayeAuxRemplacants, 0)
+      ),
+    };
+  }, [roulementSummaries]);
+
   // Validation / Refus individuel par l'Administrateur
   const handleValidateOne = async (
     ptg: ContractuelPointage,
@@ -577,15 +703,20 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
   const handleExportExcel = async () => {
     setExporting(true);
     try {
-      exportContractuellesExcel({
+      const { wb, fileName } = buildContractuellesWorkbook({
         pointages: filteredPointages,
-        allOuvriers: ouvriers,
+        allOuvriers: scopedOuvriers,
         date: `${startDate} au ${endDate}`,
         filterDesc:
           selectedDomaineId !== 'ALL'
             ? `Domaine ${domaines.find((d) => d.id === selectedDomaineId)?.nom || selectedDomaineId}`
             : 'Tous les domaines',
+        domaines,
+        serres,
+        deductionMode,
+        includeUnvalidatedInSerreDetails: includeUnvalidatedInDetails,
       });
+      XLSX.writeFile(wb, fileName);
     } catch (err: any) {
       alert(err.message || 'Erreur lors de la génération du fichier Excel.');
     } finally {
@@ -637,10 +768,10 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
               type="button"
               onClick={handleExportExcel}
               disabled={exporting}
-              className="flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs px-3.5 py-2 rounded-xl shadow-xs transition active:scale-95 disabled:opacity-50 cursor-pointer"
+              className="min-h-10 flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs px-3.5 py-2 rounded-xl transition active:scale-95 disabled:opacity-50 cursor-pointer"
             >
               <FileSpreadsheet className="w-4 h-4" />
-              <span>{exporting ? 'Génération...' : 'Export Excel Officiel (5 Feuilles)'}</span>
+              <span>{exporting ? 'Génération...' : 'Export Excel (7 Feuilles)'}</span>
             </button>
           </div>
         </div>
@@ -657,15 +788,17 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
           </div>
         )}
 
-        {/* Presets période + filtre modifications tarif */}
+        {/* Presets période + Quinzaine + mode Roulement */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[10px] font-black uppercase text-slate-500 mr-1">Période :</span>
             {(
               [
                 { id: 'today', label: "Aujourd'hui" },
-                { id: 'week', label: '7 derniers jours' },
-                { id: 'month', label: '30 derniers jours' },
+                { id: 'week', label: '7 jours' },
+                { id: 'month', label: '30 jours' },
+                { id: 'q1', label: '1ère Quinzaine (01–15)' },
+                { id: 'q2', label: '2ème Quinzaine (16–fin)' },
               ] as const
             ).map((p) => (
               <button
@@ -674,25 +807,52 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
                 onClick={() => handleApplyPreset(p.id)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
                   periodPreset === p.id
-                    ? 'bg-emerald-800 text-white shadow-2xs'
+                    ? 'bg-emerald-800 text-white'
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                 }`}
               >
                 {p.label}
               </button>
             ))}
+            <input
+              type="month"
+              value={quinzaineMonth}
+              onChange={(e) => {
+                const ym = e.target.value;
+                setQuinzaineMonth(ym);
+                if (periodPreset === 'q1' || periodPreset === 'q2') {
+                  const b = getQuinzaineBounds(ym, periodPreset === 'q1' ? 'Q1' : 'Q2');
+                  setStartDate(b.startDate);
+                  setEndDate(b.endDate);
+                }
+              }}
+              className="px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none"
+              title="Mois de la Quinzaine"
+            />
           </div>
 
-          <label className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg cursor-pointer">
-            <input
-              type="checkbox"
-              checked={onlyModifiedTarif}
-              onChange={(e) => setOnlyModifiedTarif(e.target.checked)}
-              className="rounded accent-amber-600"
-            />
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-            <span>Tarifs modifiés uniquement ({kpis.tarifsModifiesCount})</span>
-          </label>
+          <div className="flex items-center gap-2 flex-wrap">
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeUnvalidatedInDetails}
+                onChange={(e) => setIncludeUnvalidatedInDetails(e.target.checked)}
+                className="rounded accent-indigo-600"
+              />
+              <span>Inclure en attente (prévisionnel)</span>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onlyModifiedTarif}
+                onChange={(e) => setOnlyModifiedTarif(e.target.checked)}
+                className="rounded accent-amber-600"
+              />
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              <span>Tarifs modifiés ({kpis.tarifsModifiesCount})</span>
+            </label>
+          </div>
         </div>
 
         {/* Filtres multicritères */}
@@ -869,19 +1029,9 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
           }`}
         >
           <ShieldCheck className="w-3.5 h-3.5" />
-          <span>Validation Admin ({pendingSoumisList.length} soumis)</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('synthese')}
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black transition shrink-0 cursor-pointer ${
-            activeTab === 'synthese'
-              ? 'bg-slate-900 text-white shadow-xs'
-              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-          }`}
-        >
-          <span>Synthèse Officielle</span>
+          <span>
+            {isAdmin ? 'Validation Admin' : 'Suivi Validations'} ({pendingSoumisList.length} soumis)
+          </span>
         </button>
 
         <button
@@ -894,7 +1044,20 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
           }`}
         >
           <Building2 className="w-3.5 h-3.5" />
-          <span>Par Serre ({serreStats.length})</span>
+          <span>Par Serre &amp; Tâches ({serreDetailedList.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('roulement')}
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black transition shrink-0 cursor-pointer ${
+            activeTab === 'roulement'
+              ? 'bg-indigo-700 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <Repeat className="w-3.5 h-3.5" />
+          <span>Roulement Quinzaine ({roulementSummaries.length})</span>
         </button>
 
         <button
@@ -912,6 +1075,18 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
 
         <button
           type="button"
+          onClick={() => setActiveTab('synthese')}
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black transition shrink-0 cursor-pointer ${
+            activeTab === 'synthese'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+        >
+          <span>Synthèse</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveTab('journal')}
           className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black transition shrink-0 cursor-pointer ${
             activeTab === 'journal'
@@ -920,7 +1095,7 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
           }`}
         >
           <Tag className="w-3.5 h-3.5" />
-          <span>Journal & Traçabilité ({filteredPointages.length})</span>
+          <span>Journal ({filteredPointages.length})</span>
         </button>
       </div>
 
@@ -1081,6 +1256,13 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
                               <span className="bg-slate-100 text-slate-800 font-mono font-bold px-2 py-0.5 rounded">
                                 🕒 {ptg.heure_debut}–{ptg.heure_fin} (
                                 {formatDurationLabel(ptg.duree_heures)})
+                              </span>
+                            )}
+                            {ptg.est_remplacement_roulement && ptg.remplacement_de_nom && (
+                              <span className="inline-flex items-center gap-1 bg-indigo-100 text-indigo-900 font-black px-2 py-0.5 rounded border border-indigo-200">
+                                <Repeat className="w-3 h-3" />
+                                Remplaçant de {ptg.remplacement_de_nom} (charge :{' '}
+                                {ptg.remplacement_charge_dh ?? propAmount} DH)
                               </span>
                             )}
                             {ptg.motif_modification && (
@@ -1292,44 +1474,438 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
             </div>
           )}
 
-          {/* VUE 2 : PAR SERRE */}
+          {/* VUE 2 : PAR SERRE — DÉTAIL COMPLET PAR TÂCHE (ROULEMENT, ÉBOURGEONNAGE, ETC.) */}
           {activeTab === 'serres' && (
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-600 font-black text-[10px] uppercase border-b border-slate-200">
-                    <tr>
-                      <th className="py-2.5 px-3">Serre</th>
-                      <th className="py-2.5 px-3 text-center">Ouvriers</th>
-                      <th className="py-2.5 px-3 text-center">Tâches</th>
-                      <th className="py-2.5 px-3 text-right">Officiel Validé (DH)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {serreStats.length === 0 ? (
+            <div className="space-y-3">
+              {/* Barre de contrôle & totaux serres */}
+              <div className="bg-white rounded-2xl p-3.5 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-black uppercase text-slate-900">
+                    Coût réel par Serre &amp; Détail par Tâche ({serreDetailedList.length} serre(s))
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Chaque tâche effectuée dans la serre (Roulement, Ébourgeonnage, etc.) est ventilée sans double comptage.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-right">
+                    <span className="block text-[9px] font-black uppercase text-slate-400">
+                      Brut Total
+                    </span>
+                    <span className="font-mono font-bold text-slate-800 tabular-nums">
+                      {serreTotalsBar.totalBrut.toLocaleString('fr-FR', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}{' '}
+                      DH
+                    </span>
+                  </div>
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-1.5 text-right">
+                    <span className="block text-[9px] font-black uppercase text-amber-700">
+                      Déductions Rempl.
+                    </span>
+                    <span className="font-mono font-bold text-amber-900 tabular-nums">
+                      −{serreTotalsBar.totalDeduit.toLocaleString('fr-FR', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}{' '}
+                      DH
+                    </span>
+                  </div>
+                  <div className="bg-emerald-900 text-white rounded-xl px-3.5 py-1.5 text-right">
+                    <span className="block text-[9px] font-black uppercase text-emerald-300">
+                      Coût Net Total Serres
+                    </span>
+                    <span className="font-mono font-black text-sm tabular-nums">
+                      {serreTotalsBar.totalNetSerres.toLocaleString('fr-FR', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}{' '}
+                      DH
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {serreDetailedList.length === 0 ? (
+                <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-xs text-slate-500">
+                  Aucune tâche contractuelle enregistrée par serre pour cette période.
+                  {!includeUnvalidatedInDetails &&
+                    ' Activez « Inclure en attente » pour voir les pointages non encore validés.'}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {serreDetailedList.map((serreItem) => (
+                    <div
+                      key={serreItem.serreId}
+                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden"
+                    >
+                      {/* En-tête Serre */}
+                      <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-black bg-slate-900 text-white px-2 py-0.5 rounded-md">
+                              {serreItem.domaineCode}
+                            </span>
+                            <h5 className="text-sm font-black text-slate-900">
+                              {serreItem.serreNom} ({serreItem.serreCode})
+                            </h5>
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              • {serreItem.nbOuvriersDistincts} ouvrier(s) • {serreItem.tasks.length}{' '}
+                              tâche(s)
+                            </span>
+                          </div>
+                          {serreItem.titulairesRoulement.length > 0 && (
+                            <p className="text-[11px] text-indigo-800 font-semibold">
+                              Titulaire(s) Roulement fixe :{' '}
+                              <strong>
+                                {serreItem.titulairesRoulement.map((t) => t.nom).join(', ')}
+                              </strong>
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="text-right">
+                          <span className="block text-[9px] font-black uppercase text-slate-400">
+                            Coût Total Réel Serre
+                          </span>
+                          <span className="text-base font-mono font-black text-emerald-800 tabular-nums">
+                            {serreItem.totalCoutSerre.toLocaleString('fr-FR', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}{' '}
+                            DH
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Groupement par Tâche */}
+                      {serreItem.tasks.length === 0 ? (
+                        <div className="p-4 text-xs text-slate-400 italic">
+                          Titulaire affecté — aucun pointage saisi sur cette période.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-100">
+                          {serreItem.tasks.map((task) => (
+                            <div key={task.taskKey} className="p-3 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`text-xs font-black px-2 py-0.5 rounded-md border ${
+                                      task.isRoulement
+                                        ? 'bg-indigo-50 text-indigo-900 border-indigo-200'
+                                        : 'bg-slate-100 text-slate-800 border-slate-200'
+                                    }`}
+                                  >
+                                    {task.taskLabel}
+                                  </span>
+                                  <span className="text-[11px] text-slate-500 font-semibold">
+                                    {task.workerLines.length} intervenant(s)
+                                  </span>
+                                </div>
+                                <div className="text-xs font-mono font-black text-slate-900 tabular-nums">
+                                  Sous-total tâche :{' '}
+                                  <span className="text-emerald-800">
+                                    {task.totalNet.toFixed(2)} DH
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs">
+                                  <thead className="text-[10px] font-black uppercase text-slate-500 border-b border-slate-100">
+                                    <tr>
+                                      <th className="py-1.5 px-2">Ouvrier</th>
+                                      <th className="py-1.5 px-2">Rôle</th>
+                                      <th className="py-1.5 px-2 text-center">Jours</th>
+                                      <th className="py-1.5 px-2 text-right">Brut (DH)</th>
+                                      <th className="py-1.5 px-2 text-right">Déduction (DH)</th>
+                                      <th className="py-1.5 px-2 text-right">Coût Net Serre</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-50">
+                                    {task.workerLines.map((line, idx) => (
+                                      <tr key={`${line.workerId}_${idx}`}>
+                                        <td className="py-1.5 px-2 font-bold text-slate-900">
+                                          {line.nomComplet}
+                                        </td>
+                                        <td className="py-1.5 px-2">
+                                          {line.roleType === 'TITULAIRE_ROULEMENT' ? (
+                                            <span className="text-[10px] font-bold text-indigo-800">
+                                              Titulaire fixe
+                                            </span>
+                                          ) : line.roleType === 'REMPLACANT_ROULEMENT' ? (
+                                            <span className="text-[10px] font-bold text-amber-800">
+                                              Remplaçant de {line.remplaceDeNom}
+                                            </span>
+                                          ) : (
+                                            <span className="text-[10px] text-slate-500">
+                                              Standard
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-center font-mono font-bold text-slate-700 tabular-nums">
+                                          {line.joursCount}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-mono text-slate-700 tabular-nums">
+                                          {line.montantBrut.toFixed(2)}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-mono text-rose-700 tabular-nums">
+                                          {line.deductionRemplacement > 0
+                                            ? `−${line.deductionRemplacement.toFixed(2)}`
+                                            : '0.00'}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-mono font-black text-emerald-800 tabular-nums">
+                                          {line.montantNetSerre.toFixed(2)} DH
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* VUE ROULEMENT QUINZAINE : ABSENCES & CHARGES DE REMPLACEMENT */}
+          {activeTab === 'roulement' && (
+            <div className="space-y-3">
+              {/* Contrôle mode de déduction + KPIs */}
+              <div className="bg-white rounded-2xl p-3.5 border border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-black uppercase text-slate-900 flex items-center gap-1.5">
+                      <Repeat className="w-4 h-4 text-indigo-700" />
+                      Suivi Roulement Quinzaine — Remplacements &amp; Déductions
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Lorsqu&apos;un titulaire fixe est absent, la charge payée au remplaçant est déduite de sa rémunération.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-black uppercase text-slate-500">
+                      Mode déduction :
+                    </span>
+                    <select
+                      value={deductionMode}
+                      onChange={(e) => setDeductionMode(e.target.value as RoulementDeductionMode)}
+                      className="bg-slate-50 border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-800 outline-none"
+                    >
+                      <option value="DEDUCTION_BASE_QUINZAINE">
+                        Déduction sur base quinzaine / forfait
+                      </option>
+                      <option value="DEDUCTION_SUR_GAINS">
+                        Déduction sur gains travaillés
+                      </option>
+                      <option value="JOURNALIER_SANS_DOUBLE_DEDUCTION">
+                        Journalier strict (0 DH jour absent)
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200">
+                    <span className="text-[10px] font-black uppercase text-slate-500 block">
+                      Titulaires fixes
+                    </span>
+                    <span className="text-lg font-black text-slate-900 tabular-nums">
+                      {roulementTotalsBar.titulairesCount}
+                    </span>
+                  </div>
+                  <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200">
+                    <span className="text-[10px] font-black uppercase text-slate-500 block">
+                      Brut Base (DH)
+                    </span>
+                    <span className="text-lg font-mono font-black text-slate-900 tabular-nums">
+                      {roulementTotalsBar.totalBrutBase.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="bg-rose-50 rounded-xl p-2.5 border border-rose-200">
+                    <span className="text-[10px] font-black uppercase text-rose-800 block">
+                      Déduit Remplacements
+                    </span>
+                    <span className="text-lg font-mono font-black text-rose-900 tabular-nums">
+                      −{roulementTotalsBar.totalDeduit.toFixed(2)} DH
+                    </span>
+                  </div>
+                  <div className="bg-indigo-50 rounded-xl p-2.5 border border-indigo-200">
+                    <span className="text-[10px] font-black uppercase text-indigo-800 block">
+                      Payé aux Remplaçants
+                    </span>
+                    <span className="text-lg font-mono font-black text-indigo-900 tabular-nums">
+                      {roulementTotalsBar.totalPayeRemplacants.toFixed(2)} DH
+                    </span>
+                  </div>
+                  <div className="bg-emerald-900 text-white rounded-xl p-2.5">
+                    <span className="text-[10px] font-black uppercase text-emerald-300 block">
+                      Net Titulaires (DH)
+                    </span>
+                    <span className="text-lg font-mono font-black tabular-nums">
+                      {roulementTotalsBar.totalNetTitulaires.toFixed(2)} DH
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600 font-black text-[10px] uppercase border-b border-slate-200">
                       <tr>
-                        <td colSpan={4} className="py-6 text-center text-slate-400">
-                          Aucune rémunération validée trouvée.
-                        </td>
+                        <th className="py-2.5 px-3">Titulaire Roulement</th>
+                        <th className="py-2.5 px-3">Domaine &amp; Serres Fixes</th>
+                        <th className="py-2.5 px-3 text-center">Présent / Rempl.</th>
+                        <th className="py-2.5 px-3 text-right">Brut Base (DH)</th>
+                        <th className="py-2.5 px-3 text-right">Déduction Rempl.</th>
+                        <th className="py-2.5 px-3 text-right">Net Titulaire (DH)</th>
+                        <th className="py-2.5 px-3 text-right">Payé Remplaçant (DH)</th>
+                        <th className="py-2.5 px-3 text-center">Détail</th>
                       </tr>
-                    ) : (
-                      serreStats.map((item) => (
-                        <tr key={item.serre_id} className="hover:bg-slate-50/60">
-                          <td className="py-2.5 px-3 font-black text-slate-900">{item.serre_nom}</td>
-                          <td className="py-2.5 px-3 text-center text-slate-600 font-bold">
-                            {item.nbOuvriers}
-                          </td>
-                          <td className="py-2.5 px-3 text-center text-slate-600 font-bold">
-                            {item.nbTaches}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-black text-emerald-800">
-                            {item.montantTotal.toFixed(2)} DH
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {roulementSummaries.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            Aucun titulaire Roulement fixe ou remplacement enregistré sur cette période.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ) : (
+                        roulementSummaries.map((item) => {
+                          const isExpanded = Boolean(expandedRoulementWorkerIds[item.ouvrier.id]);
+                          return (
+                            <React.Fragment key={item.ouvrier.id}>
+                              <tr className="hover:bg-slate-50/70">
+                                <td className="py-2.5 px-3">
+                                  <div className="font-black text-slate-900">
+                                    {item.ouvrier.nom_complet}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-500">
+                                    {item.ouvrier.matricule} • Tarif : {item.tarifJour} DH/j
+                                    {item.forfaitQuinzaine
+                                      ? ` • Forfait ${item.forfaitQuinzaine} DH`
+                                      : ''}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <span className="font-black text-slate-800 mr-1.5">
+                                    {item.domaineCode}
+                                  </span>
+                                  <span className="text-slate-600 font-semibold">
+                                    {item.fixedSerres.length > 0
+                                      ? item.fixedSerres.map((s) => s.nom).join(', ')
+                                      : '—'}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-center font-mono tabular-nums">
+                                  <span className="text-emerald-700 font-bold">
+                                    {item.joursPresents}j
+                                  </span>
+                                  {' / '}
+                                  <span
+                                    className={
+                                      item.joursAbsentsRemplaces > 0
+                                        ? 'text-rose-700 font-black'
+                                        : 'text-slate-400'
+                                    }
+                                  >
+                                    {item.joursAbsentsRemplaces} rempl.
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-800 tabular-nums">
+                                  {item.montantBrutBase.toFixed(2)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-black text-rose-700 tabular-nums">
+                                  {item.totalChargeRemplacementDeduit > 0
+                                    ? `−${item.totalChargeRemplacementDeduit.toFixed(2)}`
+                                    : '0.00'}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-black text-emerald-800 tabular-nums">
+                                  {item.montantNetTitulaire.toFixed(2)} DH
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-800 tabular-nums">
+                                  {item.totalPayeAuxRemplacants.toFixed(2)} DH
+                                </td>
+                                <td className="py-2.5 px-3 text-center">
+                                  {item.remplacements.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedRoulementWorkerIds((prev) => ({
+                                          ...prev,
+                                          [item.ouvrier.id]: !prev[item.ouvrier.id],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold cursor-pointer"
+                                    >
+                                      <span>{item.remplacements.length}</span>
+                                      {isExpanded ? (
+                                        <ChevronUp className="w-3 h-3" />
+                                      ) : (
+                                        <ChevronDown className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span className="text-slate-400">—</span>
+                                  )}
+                                </td>
+                              </tr>
+                              {isExpanded && item.remplacements.length > 0 && (
+                                <tr className="bg-indigo-50/40">
+                                  <td colSpan={8} className="px-4 py-2.5">
+                                    <div className="space-y-1 text-[11px]">
+                                      <span className="font-black uppercase text-indigo-900 block">
+                                        Détail des remplacements imputés à {item.ouvrier.nom_complet} :
+                                      </span>
+                                      {item.remplacements.map((rep) => (
+                                        <div
+                                          key={rep.pointage_id}
+                                          className="flex flex-wrap items-center justify-between gap-2 bg-white px-3 py-1.5 rounded-lg border border-indigo-200"
+                                        >
+                                          <div>
+                                            <span className="font-mono font-bold text-slate-700 mr-2">
+                                              {rep.date}
+                                            </span>
+                                            Remplaçant : <strong>{rep.remplacant_nom}</strong> •
+                                            Serres :{' '}
+                                            <span className="text-emerald-800 font-semibold">
+                                              {rep.serres_noms.join(', ') || '—'}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-2">
+                                            <span
+                                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${getBadgeStyle(
+                                                rep.statut_validation
+                                              )}`}
+                                            >
+                                              {getStatutValidationLabel(rep.statut_validation)}
+                                            </span>
+                                            <span className="font-mono font-black text-rose-700 tabular-nums">
+                                              −{rep.montant_paye.toFixed(2)} DH
+                                            </span>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}

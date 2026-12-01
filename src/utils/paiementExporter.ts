@@ -54,6 +54,8 @@ export const PAIEMENT_SHEET_POINTAGE = 'Pointage';
 export const PAIEMENT_SHEET_TOTAUX = 'Totaux par Ouvrier';
 export const PAIEMENT_RUBAN_LABEL = 'Tous les Rubans';
 export const PAIEMENT_ALL_SERRES_LABEL = 'TOUTES LES SERRES';
+export const PAIEMENT_FIXED_OUVRIER_SUFFIX = 'D2';
+export const PAIEMENT_MANUAL_AMOUNT_WORKER_NUM = 35;
 const THRESHOLD_TARIFFS_RESERVED_KEY = '__threshold_tariffs';
 
 export const PAIEMENT_TEMPLATE_FILENAME = ADMIN_EXPORT_TEMPLATE_FILENAME;
@@ -143,6 +145,16 @@ export interface PaiementHoursOverride {
   dureeRep?: number;
   heures?: number;
   caisses?: number;
+  serreId?: string;
+  serreIds?: string[];
+  tacheId?: string;
+  domaineId?: string;
+}
+
+export interface PaiementManualAmountOverride {
+  amount: number;
+  validated: boolean;
+  validatedAt?: string;
 }
 
 export interface PaiementExcelRow {
@@ -157,6 +169,7 @@ export interface PaiementExcelRow {
   domaineId: string;
   domaineShort: string;
   serreId: string;
+  serreCodes?: string[];
   hasMissingSerre?: boolean;
   rubanId: string;
   cultureId: string;
@@ -183,6 +196,10 @@ export interface PaiementExcelRow {
   varietyBlockedReason?: string;
   missingQuantityBlocked?: boolean;
   missingQuantityReason?: string;
+  requiresManualPaymentValidation?: boolean;
+  manualPaymentBlocked?: boolean;
+  manualPaymentValidated?: boolean;
+  manualPaymentReason?: string;
   notes: string[];
 }
 
@@ -223,8 +240,20 @@ export interface PaiementPreviewResult {
   blockedVarietyRowsCount: number;
   blockedMissingQuantityRowsCount: number;
   blockedMissingQuantityWorkers: Array<{
+    rowKey?: string;
     ouvrierId: string;
     nomOuvrier: string;
+    tache: string;
+    reason: string;
+  }>;
+  blockedManualPaymentRowsCount: number;
+  blockedManualPaymentWorkers: Array<{
+    rowKey: string;
+    ouvrierId: string;
+    numeroOuvrier: number;
+    nomOuvrier: string;
+    DT: string;
+    domaineShort: string;
     tache: string;
     reason: string;
   }>;
@@ -257,15 +286,13 @@ export function createDefaultPaiementTariffs(): PaiementTariffsConfig {
 }
 
 /**
- * Contrôle d'accès strict : uniquement Admin actif (Caporal, Caporal Contractuelles & Tariq bloqués).
+ * Contrôle d'accès strict : uniquement Admin actif (Caporal, Caporal Contractuel, Caporal Contractuelles & Lecteur bloqués).
  */
 export function isAdminPaiementAuthorized(
   user?: Pick<UserAccount, 'role' | 'module_attribue' | 'username' | 'actif'> | null
 ): boolean {
   if (!user) return false;
   if (user.actif === false) return false;
-  if (user.module_attribue === 'contractuelles') return false;
-  if (String(user.username || '').trim().toLowerCase() === 'tariq') return false;
   return user.role === 'admin';
 }
 
@@ -348,12 +375,13 @@ function extractWorkerNum(raw?: unknown): number {
 
 export function formatPaiementOuvrierId(
   numeroOuvrier: number | string,
-  domaineShort: string
+  _domaineShort?: string
 ): string {
   const num = extractWorkerNum(numeroOuvrier);
   if (num <= 0) return '';
-  const domClean = (domaineShort || '').trim().toUpperCase();
-  return domClean ? `${num}-${domClean}` : String(num);
+  // Règle 1 : tous les identifiants OuvrierID utilisent obligatoirement le suffixe fixe -D2
+  // (indépendamment du domaine réel de travail DT).
+  return `${num}-${PAIEMENT_FIXED_OUVRIER_SUFFIX}`;
 }
 
 function parseSerreInfo(rawValue?: string | null): {
@@ -1671,7 +1699,7 @@ export function resolvePaiementTaskTariff(params: {
     };
   }
 
-  // 0b. TRANSFERT CAISSE & CHARIOT (règles à seuil indépendantes : 400 c. = 95 DH, > 400 = prorata, jamais 95 DH forfait normal)
+  // 0b. TRANSFERT CAISSE & CHARIOT (unité PLATEAUX, tarif unitaire = Tarif réf / Qté réf = 0,2375 DH/plateau × nombre de plateaux)
   const isTransfertCaisse =
     (fullTask.includes('transfert') && fullTask.includes('caisse')) ||
     fullTask.includes('transfert_caisse') ||
@@ -1682,14 +1710,15 @@ export function resolvePaiementTaskTariff(params: {
       tariffs.transfertCaisseQuantiteRef && tariffs.transfertCaisseQuantiteRef > 0
         ? tariffs.transfertCaisseQuantiteRef
         : DEFAULT_PAIEMENT_TARIFFS.transfertCaisseQuantiteRef;
+    const unitRate = roundPaiementAmount(refTarif / refQty);
     return {
       category: 'TRANSFERT_CAISSE',
       mode: 'CAISSE_SEUIL',
       tarifValue: refTarif,
       quantiteRef: refQty,
       coefficient: '',
-      tarifAppliqueLabel: `${refTarif} DH / ${refQty} c. (prorata > ${refQty})`,
-      uniteMetrique: 'CAISSES',
+      tarifAppliqueLabel: `${unitRate} DH / plateau`,
+      uniteMetrique: 'PLATEAUX',
     };
   }
 
@@ -1702,14 +1731,15 @@ export function resolvePaiementTaskTariff(params: {
       tariffs.chariotQuantiteRef && tariffs.chariotQuantiteRef > 0
         ? tariffs.chariotQuantiteRef
         : DEFAULT_PAIEMENT_TARIFFS.chariotQuantiteRef;
+    const unitRate = roundPaiementAmount(refTarif / refQty);
     return {
       category: 'CHARIOT',
       mode: 'CAISSE_SEUIL',
       tarifValue: refTarif,
       quantiteRef: refQty,
       coefficient: '',
-      tarifAppliqueLabel: `${refTarif} DH / ${refQty} c. (prorata > ${refQty})`,
-      uniteMetrique: 'CAISSES',
+      tarifAppliqueLabel: `${unitRate} DH / plateau`,
+      uniteMetrique: 'PLATEAUX',
     };
   }
 
@@ -1903,7 +1933,7 @@ export function resolvePaiementTaskTariff(params: {
     };
   }
 
-  // 6. TRAVAIL NORMAL (95 DH / jour, ou prorata heures réelles 95/8 = 11,875 DH/h)
+  // 6. TRAVAIL NORMAL (95 DH / jour, ou prorata heures réelles 95/8 = 11,875 DH/h ; unité & tarifExcep laissés vides)
   const normalJour = tariffs.travailNormalJour;
   return {
     category: 'TRAVAIL_NORMAL',
@@ -1911,7 +1941,7 @@ export function resolvePaiementTaskTariff(params: {
     tarifValue: normalJour,
     coefficient: '',
     tarifAppliqueLabel: `${normalJour} DH / jour`,
-    uniteMetrique: 'JOUR',
+    uniteMetrique: '',
   };
 }
 
@@ -1933,6 +1963,7 @@ export interface BuildPaiementParams {
   tariffs?: PaiementTariffsConfig;
   hoursOverrides?: Record<string, PaiementHoursOverride>;
   varietyOverrides?: Record<string, RecolteVarietyChoice>;
+  manualAmountOverrides?: Record<string, PaiementManualAmountOverride>;
   respectFrozenSnapshot?: boolean;
 }
 
@@ -1952,6 +1983,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     defaultDomaineId = 'dom_d2',
     hoursOverrides = {},
     varietyOverrides = {},
+    manualAmountOverrides = {},
     respectFrozenSnapshot = true,
   } = params;
 
@@ -1984,6 +2016,8 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
         blockedVarietyRowsCount: 0,
         blockedMissingQuantityRowsCount: 0,
         blockedMissingQuantityWorkers: [],
+        blockedManualPaymentRowsCount: 0,
+        blockedManualPaymentWorkers: [],
         warnings: [],
       };
     }
@@ -2078,6 +2112,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     explicitHeures?: number;
     explicitPeriodeJo?: string;
     seenAffSignatures: Set<string>;
+    overridesApplied?: boolean;
   }
 
   const groupsMap = new Map<string, GroupedWork>();
@@ -2357,6 +2392,27 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     });
 
     const workerGroups = Array.from(groupsMap.values()).filter((g) => g.workerKey === workerKey);
+    workerGroups.forEach((g) => {
+      if (g.overridesApplied) return;
+      g.overridesApplied = true;
+      const ovr = hoursOverrides[g.groupKey];
+      if (!ovr) return;
+      if (ovr.domaineId) {
+        const dom = resolveDomaine(ovr.domaineId);
+        g.domaineId = dom.domaineId;
+        g.domaineShort = dom.domaineShort;
+        g.dtCode = dom.dtCode;
+      }
+      if (ovr.tacheId) {
+        const ovrTache = tacheById.get(ovr.tacheId);
+        if (ovrTache) {
+          g.tacheObj = ovrTache;
+          g.tacheId = ovrTache.id;
+          g.tacheTypeId = ovrTache.code?.trim() || '';
+          g.tacheNom = ovrTache.nom?.trim() || g.tacheNom;
+        }
+      }
+    });
     const isTransportGroup = (g: GroupedWork) => {
       const nomL = normalizeText(g.tacheNom);
       const codeL = normalizeText(g.tacheTypeId);
@@ -2480,8 +2536,19 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
 
   const warnings: string[] = [];
   const blockedMissingQuantityWorkers: Array<{
+    rowKey?: string;
     ouvrierId: string;
     nomOuvrier: string;
+    tache: string;
+    reason: string;
+  }> = [];
+  const blockedManualPaymentWorkers: Array<{
+    rowKey: string;
+    ouvrierId: string;
+    numeroOuvrier: number;
+    nomOuvrier: string;
+    DT: string;
+    domaineShort: string;
     tache: string;
     reason: string;
   }> = [];
@@ -2572,25 +2639,55 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
 
     const ouvrierId = formatPaiementOuvrierId(g.numeroOuvrier, g.domaineShort) || String(g.numeroOuvrier || '');
 
+    const requiresManualPaymentValidation = g.numeroOuvrier === PAIEMENT_MANUAL_AMOUNT_WORKER_NUM;
+    const manualOvr = requiresManualPaymentValidation
+      ? manualAmountOverrides[g.groupKey] || manualAmountOverrides[String(g.numeroOuvrier)]
+      : undefined;
+    const manualPaymentValidated = Boolean(
+      requiresManualPaymentValidation &&
+        manualOvr &&
+        manualOvr.validated === true &&
+        typeof manualOvr.amount === 'number' &&
+        Number.isFinite(manualOvr.amount) &&
+        manualOvr.amount >= 0
+    );
+    const manualPaymentBlocked = requiresManualPaymentValidation && !manualPaymentValidated;
+    let manualPaymentReason: string | undefined;
+
     let missingQuantityBlocked = false;
     let missingQuantityReason: string | undefined;
 
-    if (resolvedRule.needsVarietySelection && resolvedRule.varietyBlockedReason) {
-      warnings.push(`${g.nomOuvrier} : ${resolvedRule.varietyBlockedReason}`);
+    if (!requiresManualPaymentValidation) {
+      if (resolvedRule.needsVarietySelection && resolvedRule.varietyBlockedReason) {
+        warnings.push(`${g.nomOuvrier} : ${resolvedRule.varietyBlockedReason}`);
+      }
+      if (isRecolteTask && effectiveCaisses <= 0) {
+        missingQuantityBlocked = true;
+        missingQuantityReason = `Aucune caisse saisie pour "${g.nomOuvrier}" (${g.tacheNom}) le ${dateIso}. Saisie individuelle obligatoire (> 0).`;
+        warnings.push(missingQuantityReason);
+        blockedMissingQuantityWorkers.push({
+          rowKey: g.groupKey,
+          ouvrierId,
+          nomOuvrier: g.nomOuvrier,
+          tache: g.tacheNom,
+          reason: missingQuantityReason,
+        });
+      } else if (resolvedRule.mode === 'CAISSE_SEUIL' && effectiveCaisses <= 0) {
+        warnings.push(
+          `${g.nomOuvrier} (${g.tacheNom}) : nombre de caisses manquant (0). Aucun repli vers 95 DH normal.`
+        );
+      }
     }
-    if (isRecolteTask && effectiveCaisses <= 0) {
-      missingQuantityBlocked = true;
-      missingQuantityReason = `Aucune caisse saisie pour "${g.nomOuvrier}" (${g.tacheNom}) le ${dateIso}. Saisie individuelle obligatoire (> 0).`;
-      warnings.push(missingQuantityReason);
-      blockedMissingQuantityWorkers.push({
-        ouvrierId,
-        nomOuvrier: g.nomOuvrier,
-        tache: g.tacheNom,
-        reason: missingQuantityReason,
-      });
-    } else if (resolvedRule.mode === 'CAISSE_SEUIL' && effectiveCaisses <= 0) {
+
+    if (
+      !requiresManualPaymentValidation &&
+      !resolvedRule.needsVarietySelection &&
+      !missingQuantityBlocked &&
+      (resolvedRule.mode === 'HEURE' || resolvedRule.mode === 'NORMAL_JOUR') &&
+      dureeTravaillee <= 0
+    ) {
       warnings.push(
-        `${g.nomOuvrier} (${g.tacheNom}) : nombre de caisses manquant (0). Aucun repli vers 95 DH normal.`
+        `${g.nomOuvrier} (${g.tacheNom}) : durée travaillée égale à 0h (rémunération = 0 DH). Vérifiez les horaires.`
       );
     }
 
@@ -2598,7 +2695,29 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     let tarifExcep: number | '' = resolvedRule.tarifValue;
     let tarifAppliqueLabel = resolvedRule.tarifAppliqueLabel;
 
-    if (resolvedRule.needsVarietySelection || missingQuantityBlocked) {
+    if (requiresManualPaymentValidation) {
+      if (manualPaymentValidated) {
+        remuneration = roundPaiementAmount(manualOvr!.amount);
+        tarifExcep = remuneration;
+        tarifAppliqueLabel = `Montant manuel validé (${formatDHDisplay(remuneration)} DH)`;
+      } else {
+        remuneration = 0;
+        tarifExcep = '';
+        tarifAppliqueLabel = 'Validation manuelle requise (Ouvrier n°35)';
+        manualPaymentReason = `Ouvrier n°35 (${g.nomOuvrier}) : veuillez saisir le montant du paiement et effectuer sa validation manuelle avant de confirmer.`;
+        warnings.push(manualPaymentReason);
+        blockedManualPaymentWorkers.push({
+          rowKey: g.groupKey,
+          ouvrierId,
+          numeroOuvrier: g.numeroOuvrier,
+          nomOuvrier: g.nomOuvrier,
+          DT: g.dtCode,
+          domaineShort: g.domaineShort,
+          tache: g.tacheNom,
+          reason: manualPaymentReason,
+        });
+      }
+    } else if (resolvedRule.needsVarietySelection || missingQuantityBlocked) {
       remuneration = 0;
       if (resolvedRule.needsVarietySelection) {
         tarifExcep = '';
@@ -2622,7 +2741,15 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
               ? resolvedRule.quantiteRef
               : 400;
           const refTarif = resolvedRule.tarifValue;
-          if (qty <= 0) {
+          if (
+            resolvedRule.category === 'CHARIOT' ||
+            resolvedRule.category === 'TRANSFERT_CAISSE'
+          ) {
+            const unitRate = roundPaiementAmount(refTarif / refQty);
+            tarifExcep = unitRate;
+            tarifAppliqueLabel = `${unitRate} DH / plateau`;
+            remuneration = qty > 0 ? roundPaiementAmount(qty * unitRate) : 0;
+          } else if (qty <= 0) {
             remuneration = 0;
             tarifExcep = refTarif;
           } else if (qty <= refQty) {
@@ -2644,19 +2771,20 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
           break;
         }
         case 'NORMAL_JOUR': {
+          const isStandardNormalDay = resolvedRule.category === 'TRAVAIL_NORMAL';
           if (g.explicitPrix !== undefined && g.explicitPrix > 0) {
             remuneration = roundPaiementAmount(g.explicitPrix);
             tarifExcep = remuneration;
             tarifAppliqueLabel = `${remuneration} DH (Contractuel)`;
           } else if (Math.abs(dureeTravaillee - 8) < 0.0001) {
-            // 8h standard = forfait plein (95 DH), heures incomplètes = prorata (tarifJour / 8) * dureeTravaillee
+            // 8h standard (07:00–16:00, pause 1h) = journée normale (95 DH), heures incomplètes = prorata
             remuneration = roundPaiementAmount(resolvedRule.tarifValue);
-            tarifExcep = resolvedRule.tarifValue;
+            tarifExcep = isStandardNormalDay ? '' : resolvedRule.tarifValue;
             tarifAppliqueLabel = `${resolvedRule.tarifValue} DH / jour`;
           } else {
             const hourlyRate = roundPaiementAmount(resolvedRule.tarifValue / 8);
             remuneration = roundPaiementAmount(hourlyRate * dureeTravaillee);
-            tarifExcep = hourlyRate;
+            tarifExcep = isStandardNormalDay ? '' : hourlyRate;
             tarifAppliqueLabel = `${hourlyRate} DH / h (${resolvedRule.tarifValue} DH/j)`;
           }
           break;
@@ -2664,20 +2792,67 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       }
     }
 
-    const hasMissingSerre = g.serreCodesOrder.length === 0;
-    const serreId =
-      g.serreCodesOrder.length > 1
-        ? PAIEMENT_ALL_SERRES_LABEL
-        : g.serreCodesOrder.length === 1
-        ? g.serreCodesOrder[0]
-        : '';
+    let effectiveSerreCodes = g.serreCodesOrder;
+    let forceAllSerres = false;
+    if (Array.isArray(ovr?.serreIds) && ovr.serreIds.length > 0) {
+      if (
+        ovr.serreIds.includes(PAIEMENT_ALL_SERRES_LABEL) ||
+        ovr.serreIds.includes('__ALL__')
+      ) {
+        forceAllSerres = true;
+      } else {
+        const ovrTokens = resolveSerreTokens(
+          undefined,
+          undefined,
+          ovr.serreIds,
+          undefined,
+          serreById,
+          serreByCodeOrName
+        );
+        const formatted = ovrTokens
+          .map((tok) => formatSingleSerreCode(tok, g.dtCode))
+          .filter(Boolean);
+        if (formatted.length > 0) {
+          effectiveSerreCodes = formatted;
+        }
+      }
+    } else if (ovr?.serreId && ovr.serreId.trim()) {
+      const rawSerre = ovr.serreId.trim();
+      if (rawSerre === PAIEMENT_ALL_SERRES_LABEL || rawSerre === '__ALL__') {
+        forceAllSerres = true;
+      } else {
+        const ovrTokens = resolveSerreTokens(
+          rawSerre,
+          rawSerre,
+          undefined,
+          undefined,
+          serreById,
+          serreByCodeOrName
+        );
+        const formatted = ovrTokens
+          .map((tok) => formatSingleSerreCode(tok, g.dtCode))
+          .filter(Boolean);
+        if (formatted.length > 0) {
+          effectiveSerreCodes = formatted;
+        }
+      }
+    }
+
+    const hasMissingSerre = !forceAllSerres && effectiveSerreCodes.length === 0;
+    const serreId = forceAllSerres
+      ? PAIEMENT_ALL_SERRES_LABEL
+      : effectiveSerreCodes.length > 1
+      ? PAIEMENT_ALL_SERRES_LABEL
+      : effectiveSerreCodes.length === 1
+      ? effectiveSerreCodes[0]
+      : '';
     if (hasMissingSerre) {
       warnings.push(
         `${g.nomOuvrier} (${g.tacheNom}) : aucune serre renseignée pour le ${dateIso}.`
       );
     }
 
-    const docId = `${g.dtCode}_${dateIso}_${ouvrierId || 'NA'}_${idx + 1}`;
+    const docId = `${dateIso}_${ouvrierId || 'NA'}_${idx + 1}`;
 
     return {
       rowKey: g.groupKey,
@@ -2691,6 +2866,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       domaineId: g.domaineId,
       domaineShort: g.domaineShort,
       serreId,
+      serreCodes: forceAllSerres ? [] : effectiveSerreCodes,
       hasMissingSerre,
       rubanId: PAIEMENT_RUBAN_LABEL,
       cultureId: Array.from(g.cultureSet).join('+'),
@@ -2713,10 +2889,14 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
       tarifAppliqueLabel,
       coefficient: resolvedRule.coefficient,
       remuneration,
-      needsVarietySelection: Boolean(resolvedRule.needsVarietySelection),
-      varietyBlockedReason: resolvedRule.varietyBlockedReason,
+      needsVarietySelection: !requiresManualPaymentValidation && Boolean(resolvedRule.needsVarietySelection),
+      varietyBlockedReason: requiresManualPaymentValidation ? undefined : resolvedRule.varietyBlockedReason,
       missingQuantityBlocked,
       missingQuantityReason,
+      requiresManualPaymentValidation,
+      manualPaymentBlocked,
+      manualPaymentValidated,
+      manualPaymentReason,
       notes: g.recolteNotes,
     };
   });
@@ -2724,6 +2904,7 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
   const aggregated = aggregatePaiementTotals(rows);
   const blockedVarietyRowsCount = rows.filter((r) => r.needsVarietySelection).length;
   const blockedMissingQuantityRowsCount = rows.filter((r) => r.missingQuantityBlocked).length;
+  const blockedManualPaymentRowsCount = rows.filter((r) => r.manualPaymentBlocked).length;
 
   return {
     dateIso,
@@ -2738,6 +2919,8 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     blockedVarietyRowsCount,
     blockedMissingQuantityRowsCount,
     blockedMissingQuantityWorkers,
+    blockedManualPaymentRowsCount,
+    blockedManualPaymentWorkers,
     warnings,
   };
 }
@@ -3171,6 +3354,21 @@ export async function exportPaiementExcel(params: {
       grandTotalDH: 0,
       usedTemplateFile: false,
       error: `Export bloqué : saisie individuelle des caisses de récolte obligatoire (> 0) pour : ${workersList}.`,
+    };
+  }
+
+  const manualBlockedRows = preview.rows.filter((r) => r.manualPaymentBlocked);
+  if (manualBlockedRows.length > 0 || (preview.blockedManualPaymentRowsCount || 0) > 0) {
+    const workersList = manualBlockedRows
+      .map((r) => `${r.ouvrierId || `n°${r.numeroOuvrier}`} (${r.nomOuvrier})`)
+      .join(', ');
+    return {
+      success: false,
+      filename: '',
+      totalLignes: 0,
+      grandTotalDH: 0,
+      usedTemplateFile: false,
+      error: `Export bloqué : veuillez saisir le montant du paiement de l'ouvrier n°35 et effectuer sa validation manuelle avant de confirmer (${workersList || 'Ouvrier n°35'}).`,
     };
   }
 

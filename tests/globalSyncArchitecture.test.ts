@@ -82,6 +82,7 @@ function createMockSupabase() {
 
   const failWrites = new Set<string>();
   const failReads = new Set<string>();
+  const customWriteErrors = new Map<string, { message: string; code: string }>();
 
   function clone<T>(v: T): T {
     return JSON.parse(JSON.stringify(v));
@@ -172,6 +173,7 @@ function createMockSupabase() {
     tables,
     failWrites,
     failReads,
+    customWriteErrors,
     auth: {
       getSession: async () => ({
         data: { session: { access_token: 'mock_jwt_session', user: { id: 'usr_admin' } } },
@@ -184,6 +186,9 @@ function createMockSupabase() {
         select: () => makeSelectBuilder(table),
         upsert: (payload: any, opts?: { onConflict?: string }) => {
           const exec = () => {
+            if (customWriteErrors.has(table)) {
+              return { data: null, error: customWriteErrors.get(table)! };
+            }
             if (failWrites.has(table)) {
               return { data: null, error: { message: `Simulated write error on ${table}`, code: '500' } };
             }
@@ -271,8 +276,14 @@ async function runTests() {
   const { app } = await import('../server');
   const storage = await import('../src/services/storage');
   const syncOutbox = await import('../src/services/syncOutbox');
+  const supabaseSync = await import('../src/services/supabaseSync');
   const globalSync = await import('../src/services/globalSyncService');
   const paiementExp = await import('../src/utils/paiementExporter');
+  const recoveryImporter = await import('../src/utils/recoveryImporter');
+  const stockService = await import('../src/services/stockService');
+  const contractuelService = await import('../src/services/contractuelService');
+  const heuresSuppService = await import('../src/services/heuresSupplementairesService');
+  const tachesSuppService = await import('../src/services/tachesSupplementairesService');
 
   // Démarrer le serveur Express réel sur port éphémère (Instance 1)
   let server1: any = await new Promise((resolve) => {
@@ -862,7 +873,8 @@ async function runTests() {
 
     const scopeCaporal = globalSync.getPermittedSyncScope(caporalRecolteUser);
     assert.equal(scopeCaporal.canSyncRecolte, true);
-    assert.equal(scopeCaporal.canSyncSupplementaires, true);
+    assert.equal(scopeCaporal.canSyncSupplementaires, false);
+    assert.equal(scopeCaporal.canPullSupplementaires, false);
     assert.equal(scopeCaporal.canSyncContractuels, false);
     assert.equal(scopeCaporal.canSyncPaiement, false);
     assert.equal(scopeCaporal.canSyncStock, false);
@@ -897,7 +909,580 @@ async function runTests() {
     });
     assert.equal(caporalCtrRes.status, 403, 'Caporal Récolte bloqué sur Contractuelles');
 
-    console.log('✅ TOUS LES TESTS DE SYNCHRONISATION GLOBALE ONT RÉUSSI (9/9 scénarios vérifiés)');
+    // =========================================================================
+    // TEST 10 : Ordre strict FK Parents -> Enfants lors du tri Outbox
+    // =========================================================================
+    const mixedOps: Parameters<typeof supabaseSync.sortOutboxOpsByFkOrder>[0] = [
+      {
+        opId: 'op_child_ptg',
+        table: 'pointages',
+        action: 'upsert',
+        companyId,
+        entityId: 'ptg_fk_1',
+        updatedAt: 1000,
+        data: { id: 'ptg_fk_1', company_id: companyId },
+        createdAt: 1000,
+        retryCount: 0,
+      },
+      {
+        opId: 'op_child_aff',
+        table: 'affectations',
+        action: 'upsert',
+        companyId,
+        entityId: 'aff_fk_1',
+        updatedAt: 1001,
+        data: { id: 'aff_fk_1', company_id: companyId },
+        createdAt: 1001,
+        retryCount: 0,
+      },
+      {
+        opId: 'op_parent_dom',
+        table: 'domaines',
+        action: 'upsert',
+        companyId,
+        entityId: 'dom_fk_1',
+        updatedAt: 1002,
+        data: { id: 'dom_fk_1', company_id: companyId },
+        createdAt: 1002,
+        retryCount: 0,
+      },
+      {
+        opId: 'op_parent_ouv',
+        table: 'ouvriers',
+        action: 'upsert',
+        companyId,
+        entityId: 'ouv_fk_1',
+        updatedAt: 1003,
+        data: { id: 'ouv_fk_1', company_id: companyId },
+        createdAt: 1003,
+        retryCount: 0,
+      },
+      {
+        opId: 'op_parent_cie',
+        table: 'companies',
+        action: 'upsert',
+        companyId,
+        entityId: companyId,
+        updatedAt: 1004,
+        data: { id: companyId },
+        createdAt: 1004,
+        retryCount: 0,
+      },
+    ];
+    const sortedOps = supabaseSync.sortOutboxOpsByFkOrder(mixedOps);
+    assert.deepEqual(
+      sortedOps.map((o) => o.table),
+      ['companies', 'domaines', 'ouvriers', 'affectations', 'pointages'],
+      'Ordre FK strict : companies -> domaines -> ouvriers -> affectations -> pointages'
+    );
+
+    // =========================================================================
+    // TEST 11 : Erreurs classifiées (23503, 23505, 42501) & vérité d'état UI
+    // =========================================================================
+    const err23503 = syncOutbox.classifySyncError(
+      { code: '23503', message: 'violates foreign key constraint' },
+      { table: 'pointages', entityId: 'ptg_err' }
+    );
+    const err23505 = syncOutbox.classifySyncError(
+      { code: '23505', message: 'duplicate key value violates unique constraint' },
+      { table: 'ouvriers', entityId: 'ouv_dup' }
+    );
+    const err42501 = syncOutbox.classifySyncError(
+      { code: '42501', message: 'new row violates row-level security policy' },
+      { table: 'recolte_entries', entityId: 'rec_rls' }
+    );
+    assert.equal(err23503.code, 'FK_VIOLATION_23503');
+    assert.equal(err23505.code, 'DUPLICATE_23505');
+    assert.equal(err42501.code, 'RLS_FORBIDDEN_42501');
+
+    const deviceErrStore: Record<string, string> = {};
+    switchDeviceStorage(deviceErrStore);
+    syncOutbox.resetSyncStatusStoreForTests();
+    storage.initStorage();
+    storage.setActiveCompanyId(companyId);
+    storage.setCurrentUser(adminUser);
+
+    const ouvErrSave = storage.saveOuvrier(companyId, {
+      id: 'ouv_err_1',
+      numero: 901,
+      nom: 'OUVRIER TEST ERREUR',
+      actif: true,
+    });
+    assert.equal(ouvErrSave.success, true);
+
+    mockSupabase.customWriteErrors.set('pointages', {
+      code: '23503',
+      message: 'insert or update on table "pointages" violates foreign key constraint',
+    });
+    const ptgErrRes = storage.addPointage(companyId, 'ouv_err_1', testDate, null, 'dom_d2');
+    assert.equal(ptgErrRes.success, true);
+
+    const errRun = await globalSync.syncBidirectionalAll({
+      companyId,
+      user: adminUser,
+      supabaseClient: mockSupabase as any,
+      baseUrl: baseUrl2,
+      accessToken: 'dev_admin_token',
+      ignoreNavigatorOnline: true,
+      skipSessionCheck: true,
+      dateIso: testDate,
+    });
+    mockSupabase.customWriteErrors.delete('pointages');
+    assert.ok(errRun.errors.length >= 1);
+    const errSnap = syncOutbox.getSyncStatusSnapshot();
+    assert.notEqual(errSnap.summaryStatus, 'SYNCED', 'Ne doit JAMAIS afficher SYNCED si une erreur existe');
+    assert.equal(errSnap.summaryStatus, 'ERROR');
+    assert.ok(errSnap.failedCount >= 1);
+    assert.ok(errSnap.errors.some((e) => e.code === 'FK_VIOLATION_23503'));
+
+    // =========================================================================
+    // TEST 12 : Backfill Admin local (65 ouvriers réels + tâches, sans démos ouv_1..15)
+    //           + Visibilité partagée immédiate sur appareil Caporal
+    // =========================================================================
+    const deviceBackfillStore: Record<string, string> = {};
+    switchDeviceStorage(deviceBackfillStore);
+    syncOutbox.resetSyncStatusStoreForTests();
+    storage.initStorage();
+    storage.setActiveCompanyId(companyId);
+    storage.setCurrentUser(adminUser);
+
+    // Remplir directement le cache local sans passer par enqueueOutboxOp pour simuler
+    // les données historiques déjà présentes uniquement dans localStorage sur le téléphone Admin.
+    const rawWorkers65 = Array.from({ length: 65 }, (_, i) => ({
+      id: `ouv_real_backfill_${i + 1}`,
+      company_id: companyId,
+      numero: 200 + i + 1,
+      nom: `OUVRIER BACKFILL ${i + 1}`,
+      actif: true,
+      createdAt: '2026-11-10T08:00:00Z',
+      updated_at: '2026-11-10T08:00:00Z',
+    }));
+    // Inclure un ouvrier démo provisoire pour vérifier son exclusion du backfill
+    rawWorkers65.push({
+      id: 'ouv_1',
+      company_id: companyId,
+      numero: 1,
+      nom: 'Mohammed Amine',
+      actif: true,
+      createdAt: '2026-11-10T08:00:00Z',
+      updated_at: '2026-11-10T08:00:00Z',
+    });
+    deviceBackfillStore[storage.STORAGE_KEYS.OUVRIERS] = JSON.stringify(rawWorkers65);
+    deviceBackfillStore[storage.STORAGE_KEYS.TACHES] = JSON.stringify([
+      {
+        id: 'tch_backfill_1',
+        company_id: companyId,
+        nom: 'PALISSAGE BACKFILL',
+        remuneration_mode: 'NORMAL',
+        tarif_heure: 11.875,
+        actif: true,
+        updated_at: '2026-11-10T08:00:00Z',
+      },
+    ]);
+
+    const mockSupabaseBackfill = createMockSupabase();
+    // Ajouter aussi une récolte créée par Admin pour vérifier qu'un Caporal la voit bien
+    mockSupabaseBackfill.tables.recolte_entries.push({
+      id: 'rec_admin_shared_1',
+      company_id: companyId,
+      date: testDate,
+      ouvrier_id: 'ouv_real_backfill_1',
+      nom_ouvrier: 'OUVRIER BACKFILL 1',
+      numero_ouvrier: 201,
+      serre_id: 'serre_test_999',
+      serre_nom: 'SERRE 999',
+      domaine_id: 'dom_d2',
+      caisses: 48,
+      created_by_id: adminUser.id,
+      created_by_nom: adminUser.nom,
+      created_at: '2026-11-18T10:00:00Z',
+      updated_at: '2026-11-18T10:00:00Z',
+    });
+
+    const backfillSync = await globalSync.syncBidirectionalAll({
+      companyId,
+      user: adminUser,
+      supabaseClient: mockSupabaseBackfill as any,
+      baseUrl: baseUrl2,
+      accessToken: 'dev_admin_token',
+      ignoreNavigatorOnline: true,
+      skipSessionCheck: true,
+      dateIso: testDate,
+    });
+    assert.equal(backfillSync.errors.length, 0);
+    assert.equal(
+      mockSupabaseBackfill.tables.ouvriers.filter((o) => String(o.id).startsWith('ouv_real_backfill_')).length,
+      65,
+      'Les 65 ouvriers réels locaux non encore synchronisés doivent être poussés automatiquement vers Supabase'
+    );
+    assert.ok(
+      !mockSupabaseBackfill.tables.ouvriers.some((o) => o.id === 'ouv_1' && o.nom === 'Mohammed Amine'),
+      'Les ouvriers démo provisoires ne doivent pas être backfilled'
+    );
+    assert.ok(
+      mockSupabaseBackfill.tables.taches.some((t) => t.id === 'tch_backfill_1'),
+      'La tâche locale non synchronisée doit être backfilled'
+    );
+
+    // Appareil Caporal vierge tire les 65 ouvriers + tâches + toutes les récoltes de l'entreprise
+    const deviceCaporalSharedStore: Record<string, string> = {};
+    switchDeviceStorage(deviceCaporalSharedStore);
+    storage.initStorage();
+    storage.setActiveCompanyId(companyId);
+    storage.setCurrentUser(caporalRecolteUser);
+
+    const caporalPullReport = await globalSync.syncBidirectionalAll({
+      companyId,
+      user: caporalRecolteUser,
+      supabaseClient: mockSupabaseBackfill as any,
+      baseUrl: baseUrl2,
+      accessToken: 'dev_caporal_token',
+      ignoreNavigatorOnline: true,
+      skipSessionCheck: true,
+      dateIso: testDate,
+    });
+    assert.equal(caporalPullReport.errors.length, 0);
+    const caporalWorkers = storage.getOuvriers(companyId);
+    assert.equal(
+      caporalWorkers.filter((o) => String(o.id).startsWith('ouv_real_backfill_')).length,
+      65,
+      'Le Caporal sur un autre téléphone doit voir exactement les 65 ouvriers enregistrés par Admin'
+    );
+    assert.ok(
+      storage.getTaches(companyId).some((t) => t.id === 'tch_backfill_1'),
+      'Le Caporal doit voir les tâches partagées de l entreprise'
+    );
+    assert.ok(
+      storage.getRecoltes(companyId).some((r) => r.id === 'rec_admin_shared_1' && r.caisses === 48),
+      'Le Caporal doit voir toutes les récoltes de son entreprise (sans filtre created_by_id)'
+    );
+
+    // =========================================================================
+    // TEST 13 : Importateur de Récupération Vérifié (Dry-Run + LWW + Collisions + Push FK)
+    // =========================================================================
+    const deviceRecoveryStore: Record<string, string> = {};
+    switchDeviceStorage(deviceRecoveryStore);
+    syncOutbox.resetSyncStatusStoreForTests();
+    storage.initStorage();
+    storage.setActiveCompanyId(companyId);
+    storage.setCurrentUser(adminUser);
+
+    // Pré-remplir un ouvrier local plus récent (LWW doit le protéger) et un autre avec numéro en collision
+    storage.saveOuvrier(companyId, {
+      id: 'ouv_lww_protected',
+      numero: 401,
+      nom: 'VERSION LOCALE PLUS RECENTE',
+      actif: true,
+      updated_at: '2026-11-20T12:00:00Z',
+    });
+    storage.saveOuvrier(companyId, {
+      id: 'ouv_existing_num402',
+      numero: 402,
+      nom: 'OUVRIER EXISTANT NUM 402',
+      actif: true,
+      updated_at: '2026-11-18T08:00:00Z',
+    });
+
+    const mockSupabaseRecovery = createMockSupabase();
+    const syntheticIntegralPayload = {
+      format: 'LAHCEN_POINTEUR_SECURE_RECOVERY_V1',
+      exportedAt: '2026-11-19T15:00:00Z',
+      localStorage_raw: {
+        [storage.STORAGE_KEYS.OUVRIERS]: JSON.stringify([
+          {
+            id: 'ouv_recov_uuid_500',
+            company_id: companyId,
+            numero: 500,
+            nom: 'OUVRIER RECUPERE EXACT',
+            actif: true,
+            updated_at: '2026-11-19T14:00:00Z',
+          },
+          {
+            id: 'ouv_lww_protected',
+            company_id: companyId,
+            numero: 401,
+            nom: 'ANCIENNE VERSION FICHIER',
+            actif: true,
+            updated_at: '2026-11-18T10:00:00Z',
+          },
+          {
+            id: 'ouv_collision_other_id',
+            company_id: companyId,
+            numero: 402,
+            nom: 'DOUBLON NUMERO 402',
+            actif: true,
+            updated_at: '2026-11-19T14:00:00Z',
+          },
+          {
+            id: 'ouv_foreign_company',
+            company_id: 'cie_autre_entreprise',
+            numero: 999,
+            nom: 'ETRANGER EXCLU',
+            actif: true,
+          },
+        ]),
+        [storage.STORAGE_KEYS.GAZOIL_CONFIG]: JSON.stringify({
+          [companyId]: {
+            stockInitial: 12,
+            initialSet: true,
+            seuilAlerte: 50,
+            updated_at: '2026-11-19T14:00:00Z',
+          },
+        }),
+        [storage.STORAGE_KEYS.GAZOIL_MOUVEMENTS]: JSON.stringify([
+          {
+            id: 'gaz_recov_entree_1',
+            company_id: companyId,
+            date: '2026-11-19',
+            type: 'entree',
+            quantite: 1260,
+            updated_at: '2026-11-19T14:00:00Z',
+          },
+          {
+            id: 'gaz_recov_sortie_1',
+            company_id: companyId,
+            date: '2026-11-19',
+            type: 'sortie',
+            quantite: 1212,
+            updated_at: '2026-11-19T14:05:00Z',
+          },
+        ]),
+      },
+    };
+    const syntheticJson = JSON.stringify(syntheticIntegralPayload);
+
+    const dryRun = await recoveryImporter.analyzeRecoveryImport(syntheticJson, companyId, {
+      supabaseClient: mockSupabaseRecovery as any,
+    });
+    assert.equal(dryRun.valid, true);
+    assert.equal(dryRun.format, 'INTEGRAL_LOCALSTORAGE_RAW');
+    assert.ok(dryRun.crossCompanyExcludedCount >= 1, 'Les données étrangères doivent être exclues');
+    assert.ok(dryRun.totals.skippedLww >= 1, 'L enregistrement plus récent doit être protégé par LWW');
+    assert.ok(dryRun.totals.collisions >= 1, 'La collision de numéro ouvrier 402 doit être détectée');
+
+    const execReport = await recoveryImporter.executeVerifiedRecoveryImport(syntheticJson, companyId, {
+      user: adminUser,
+      supabaseClient: mockSupabaseRecovery as any,
+      baseUrl: baseUrl2,
+      accessToken: 'dev_admin_token',
+      ignoreNavigatorOnline: true,
+      skipSessionCheck: true,
+      runSync: true,
+    });
+    assert.equal(execReport.success, true);
+    const recoveredWorkers = storage.getOuvriers(companyId);
+    assert.ok(
+      recoveredWorkers.some((o) => o.id === 'ouv_recov_uuid_500' && o.numero === 500),
+      'UUID et numéro exact préservés après import'
+    );
+    assert.equal(
+      recoveredWorkers.find((o) => o.id === 'ouv_lww_protected')?.nom,
+      'VERSION LOCALE PLUS RECENTE',
+      'LWW empêche l écrasement par une version plus ancienne du fichier'
+    );
+    assert.ok(
+      !recoveredWorkers.some((o) => o.id === 'ouv_collision_other_id'),
+      'Aucune collision de numéro ne doit écraser ou dupliquer sans résolution'
+    );
+    assert.equal(storage.calculerStockGazoil(companyId).stockActuel, 12 + 1260 - 1212, 'Quantités Gazoil exactes préservées (60 L)');
+    assert.ok(
+      mockSupabaseRecovery.tables.ouvriers.some((o) => o.id === 'ouv_recov_uuid_500'),
+      'Données restaurées poussées dans Supabase'
+    );
+
+    // =========================================================================
+    // TEST 14 : Rôle LECTEUR (Mahdi) — Consultation globale + Zéro écriture (Local + Serveur + Recovery)
+    // =========================================================================
+    const lecteurUser = {
+      id: 'c7b0991c-7f2d-4021-ad90-10b741365b1e',
+      username: 'mahdi@lecture.com',
+      nom: 'Mahdi (Lecteur)',
+      role: 'lecteur' as const,
+      module_attribue: 'all' as const,
+      company_id: companyId,
+      actif: true,
+      createdAt: '2026-11-18T08:00:00Z',
+    };
+
+    const scopeLecteur = globalSync.getPermittedSyncScope(lecteurUser);
+    assert.equal(scopeLecteur.isReadOnly, true);
+    assert.equal(scopeLecteur.canPullRecolte, true);
+    assert.equal(scopeLecteur.canPullStock, true);
+    assert.equal(scopeLecteur.canPullSupplementaires, true);
+    assert.equal(scopeLecteur.canPullContractuels, true);
+    assert.equal(scopeLecteur.canPullPaiement, true);
+    assert.equal(scopeLecteur.allowedCorePushTables.size, 0, 'Lecteur ne doit avoir aucune table en écriture');
+    assert.equal(scopeLecteur.canSyncPointage, false);
+    assert.equal(scopeLecteur.canSyncReferentiels, false);
+    assert.equal(scopeLecteur.canSyncGazoil, false);
+    assert.equal(scopeLecteur.canSyncRecolte, false);
+    assert.equal(scopeLecteur.canSyncSupplementaires, false);
+    assert.equal(scopeLecteur.canSyncContractuels, false);
+    assert.equal(scopeLecteur.canSyncStock, false);
+    assert.equal(scopeLecteur.canSyncPaiement, false);
+
+    const deviceLecteurStore: Record<string, string> = {};
+    switchDeviceStorage(deviceLecteurStore);
+    syncOutbox.resetSyncStatusStoreForTests();
+    storage.initStorage();
+    storage.setActiveCompanyId(companyId);
+    storage.setCurrentUser(lecteurUser);
+
+    // Vider d'abord la queue éventuellement créée par initStorage avant de fixer lecteur
+    syncOutbox.dequeueOutboxOpsById(
+      syncOutbox.OUTBOX_KEYS.REFERENTIELS,
+      syncOutbox.getOutboxOps(syncOutbox.OUTBOX_KEYS.REFERENTIELS).map((o) => o.opId)
+    );
+    assert.equal(syncOutbox.getTotalPendingOutboxCount(), 0);
+
+    // 14a. Blocage de toutes les mutations locales + services métier
+    const ouvLecteurRes = storage.saveOuvrier(companyId, { numero: 888, nom: 'INTERDIT', actif: true });
+    assert.equal(ouvLecteurRes.success, false, 'Lecteur bloqué sur saveOuvrier');
+
+    const ptgLecteurRes = storage.addPointage(companyId, 'ouv_1', testDate, 'tch_1', 'dom_d2');
+    assert.equal(ptgLecteurRes.success, false, 'Lecteur bloqué sur addPointage');
+
+    const recLecteurRes = storage.addRecolteEntries(
+      companyId,
+      [
+        {
+          date: testDate,
+          ouvrier_id: 'ouv_1',
+          nom_ouvrier: 'X',
+          numero_ouvrier: 1,
+          serre_id: 's1',
+          serre_nom: 'Serre 1',
+          caisses: 10,
+        },
+      ],
+      { id: lecteurUser.id, nom: lecteurUser.nom }
+    );
+    assert.equal(recLecteurRes.success, false, 'Lecteur bloqué sur addRecolteEntries');
+
+    const gazLecteurRes = storage.addGazoilMouvement(companyId, {
+      date: testDate,
+      type: 'entree',
+      quantite: 100,
+    });
+    assert.equal(gazLecteurRes.success, false, 'Lecteur bloqué sur addGazoilMouvement');
+
+    const stockLecteurRes = await stockService.createProduit('ENGRAIS INTERDIT', 'KG', 5, 10);
+    assert.equal(stockLecteurRes.success, false, 'Lecteur bloqué sur stockService.createProduit');
+
+    const ctrLecteurRes = await contractuelService.saveContractuelContrat({
+      company_id: companyId,
+      designation: 'CONTRAT INTERDIT',
+      prix_unitaire: 100,
+      unite: 'JOUR',
+      mode_remuneration: 'JOUR',
+    });
+    assert.equal(ctrLecteurRes.success, false, 'Lecteur bloqué sur contractuelService.saveContractuelContrat');
+
+    const hrsLecteurRes = await heuresSuppService.createHeureSupplementaireServer({
+      ouvrier_id: 'ouv_1',
+      numero_ouvrier: 1,
+      date: testDate,
+      heures: 2,
+    });
+    assert.equal(hrsLecteurRes.success, false, 'Lecteur bloqué sur createHeureSupplementaireServer');
+
+    const tSupLecteurRes = await tachesSuppService.createTachesSupplementairesServer({
+      ouvriers: [{ id: 'ouv_1', numero: 1 }],
+      date: testDate,
+      nom_tache: 'INTERDIT',
+      quantite: 5,
+      unite: 'KG',
+    });
+    assert.equal(tSupLecteurRes.success, false, 'Lecteur bloqué sur createTachesSupplementairesServer');
+
+    const recovLecteurRes = await recoveryImporter.executeVerifiedRecoveryImport(syntheticJson, companyId, {
+      user: lecteurUser,
+      supabaseClient: mockSupabaseRecovery as any,
+      runSync: false,
+    });
+    assert.equal(recovLecteurRes.success, false, 'Lecteur bloqué sur executeVerifiedRecoveryImport');
+
+    assert.equal(
+      syncOutbox.getTotalPendingOutboxCount(),
+      0,
+      'Aucune opération Outbox ne doit être mise en file pour le rôle lecteur'
+    );
+
+    // 14b. Endpoints Express : GET autorisés (200) sur tous les modules, écritures bloquées (403)
+    const lecteurHeaders = {
+      Authorization: 'Bearer dev_lecteur_token',
+      'x-company-id': companyId,
+    };
+
+    const lecteurGetEndpoints = [
+      `/api/recolte?company_id=${companyId}&date=${testDate}`,
+      `/api/stock`,
+      `/api/stock/mouvements`,
+      `/api/heures-supplementaires?date=${testDate}`,
+      `/api/taches-supplementaires?date=${testDate}`,
+      `/api/supplementaires/recap?date=${testDate}`,
+      `/api/contractuels/contrats`,
+      `/api/contractuels/ouvriers`,
+      `/api/contractuels/pointages?date=${testDate}`,
+      `/api/users`,
+    ];
+
+    for (const endpoint of lecteurGetEndpoints) {
+      const res = await fetch(`${baseUrl2}${endpoint}`, { headers: lecteurHeaders });
+      assert.equal(res.status, 200, `GET ${endpoint} doit renvoyer 200 pour lecteur (reçu ${res.status})`);
+    }
+
+    const lecteurWriteChecks: Array<{ method: string; url: string; body?: any }> = [
+      {
+        method: 'POST',
+        url: '/api/recolte',
+        body: { date: testDate, ouvrier_id: 'ouv_1', serre_id: 's1', nombre_caisses: 10 },
+      },
+      {
+        method: 'POST',
+        url: '/api/stock/produit',
+        body: { nom: 'TEST', unite: 'KG', stock_initial: 5 },
+      },
+      {
+        method: 'POST',
+        url: '/api/heures-supplementaires',
+        body: { ouvrier_id: 'ouv_1', numero_ouvrier: 1, date: testDate, heures: 2 },
+      },
+      {
+        method: 'POST',
+        url: '/api/taches-supplementaires',
+        body: { ouvriers: [{ id: 'ouv_1', numero: 1 }], date: testDate, nom_tache: 'T', quantite: 1, unite: 'KG' },
+      },
+      {
+        method: 'POST',
+        url: '/api/contractuels/contrats',
+        body: { designation: 'TEST', prix_unitaire: 100, unite: 'JOUR' },
+      },
+      {
+        method: 'POST',
+        url: '/api/contractuels/pointages',
+        body: { ouvrier_id: 'c_1', date: testDate },
+      },
+      {
+        method: 'DELETE',
+        url: `/api/recolte/rec_fake_id`,
+      },
+    ];
+
+    for (const check of lecteurWriteChecks) {
+      const res = await fetch(`${baseUrl2}${check.url}`, {
+        method: check.method,
+        headers: { ...lecteurHeaders, 'Content-Type': 'application/json' },
+        body: check.body ? JSON.stringify(check.body) : undefined,
+      });
+      assert.equal(
+        res.status,
+        403,
+        `${check.method} ${check.url} doit renvoyer HTTP 403 pour lecteur (reçu ${res.status})`
+      );
+    }
+
+    console.log('✅ TOUS LES TESTS DE SYNCHRONISATION GLOBALE ONT RÉUSSI (14/14 scénarios vérifiés)');
   } finally {
     if (server1) await new Promise<void>((r) => server1.close(() => r()));
     if (server2) await new Promise<void>((r) => server2.close(() => r()));

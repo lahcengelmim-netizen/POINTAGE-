@@ -69,33 +69,30 @@ export const UserProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       const userEmail = (authUser?.email || '').toLowerCase();
-      const isTariq = userEmail === 'tariq@caporal.com' || String(profile.username || '').toLowerCase() === 'tariq';
+      const rawRole = String(profile.role || '').trim();
       const isCaporalContractuelNew =
-        !isTariq &&
-        (profile.role === 'caporal_contractuel' || profile.module_attribue === 'caporal_contractuel');
+        rawRole === 'caporal_contractuel' ||
+        (rawRole !== 'admin' && rawRole !== 'lecteur' && profile.module_attribue === 'caporal_contractuel');
       const isContractuel =
         !isCaporalContractuelNew &&
-        (profile.role === 'caporal_contractuelles' ||
-          profile.module_attribue === 'contractuelles' ||
-          isTariq);
+        (rawRole === 'caporal_contractuelles' ||
+          (rawRole !== 'admin' && rawRole !== 'lecteur' && profile.module_attribue === 'contractuelles'));
 
       const assignedModule = isCaporalContractuelNew
         ? 'caporal_contractuel'
         : isContractuel
           ? 'contractuelles'
-          : (profile.module_attribue || 'recolte');
+          : (profile.module_attribue || (rawRole === 'admin' ? 'all' : 'recolte'));
       const assignedRole = isCaporalContractuelNew
         ? 'caporal_contractuel'
-        : isTariq
+        : isContractuel
           ? 'caporal_contractuelles'
-          : isContractuel
-            ? (profile.role === 'admin' ? 'admin' : 'caporal_contractuelles')
-            : (profile.role || 'caporal');
+          : (rawRole || 'caporal');
 
       const userAcc: UserAccount = {
         id: profile.id,
         username: profile.username || userEmail.split('@')[0] || 'user',
-        nom: isTariq ? 'Tariq (Caporal Contractuelles)' : (profile.nom || 'Utilisateur'),
+        nom: profile.nom || 'Utilisateur',
         role: assignedRole as any,
         module_attribue: assignedModule as any,
         domaines_autorises: Array.isArray(profile.domaines_autorises) ? profile.domaines_autorises : undefined,

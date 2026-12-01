@@ -1,7 +1,9 @@
-import { supabase } from './supabaseClient';
+import { isSupabaseConfigured, supabase } from './supabaseClient';
 import {
   STORAGE_KEYS,
   getDefaultDomaineId,
+  isProvisionalDefaultOuvrier,
+  isProvisionalDefaultTache,
   reconcileAffectationsFromRemote,
   reconcileCompaniesFromRemote,
   reconcileDomainesFromRemote,
@@ -19,10 +21,15 @@ import {
 } from './storage';
 import {
   OUTBOX_KEYS,
+  SyncErrorDetail,
+  classifySyncError,
   dequeueOutboxOpsById,
+  enqueueOutboxOp,
   getOutboxOps,
+  isDeletedTombstone,
   markOutboxOpsFailed,
   migrateLegacySyncQueue,
+  safeReadJson,
   OutboxOp,
 } from './syncOutbox';
 import { TacheSerreConfig } from '../types';
@@ -32,17 +39,18 @@ export interface SupabaseSyncOptions {
   skipSessionCheck?: boolean;
   ignoreNavigatorOnline?: boolean;
   allowedTables?: Set<string>;
+  force?: boolean;
 }
 
 export interface CorePullResult {
   pulledCounts: Record<string, number>;
-  errors: Array<{ table: string; error: string }>;
+  errors: Array<{ table: string; error: string; classified?: SyncErrorDetail }>;
 }
 
 export interface CorePushResult {
   pushedCount: number;
   failedCount: number;
-  errors: Array<{ table: string; entityId: string; error: string }>;
+  errors: Array<{ table: string; entityId: string; error: string; classified?: SyncErrorDetail }>;
 }
 
 // Map local storage keys to Supabase table names
@@ -107,8 +115,7 @@ export function normalizePayloadForSupabase(tableName: string, rawData: any): an
   }
 
   if (tableName === 'affectations') {
-    const { serres_ids: _ids, serres_noms: _noms, ...dbRow } = data;
-    return dbRow;
+    return data;
   }
 
   if (tableName === 'recolte_entries') {
@@ -243,7 +250,7 @@ export async function upsertWithColumnFallback(
   onConflict: string = 'id'
 ): Promise<{ error: any | null }> {
   const currentPayload = { ...payload };
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const res = await client.from(tableName).upsert(currentPayload, { onConflict });
     if (!res?.error) return { error: null };
     const unknownCol = extractUnknownColumnName(res.error);
@@ -404,6 +411,54 @@ export async function pullReferentielsSerresFromSupabase(
   }
 }
 
+const FK_TABLE_PRIORITY: Record<string, number> = {
+  companies: 10,
+  domaines: 20,
+  serres: 30,
+  ouvriers: 40,
+  taches: 50,
+  ouvrier_domaine_affectations: 60,
+  tache_serres: 70,
+  affectations: 80,
+  pointages: 90,
+  recolte_entries: 100,
+  stock_produits: 110,
+  stock_mouvements: 120,
+  gazoil_config: 130,
+  gazoil_mouvements: 140,
+  heures_supplementaires: 150,
+  taches_supplementaires: 160,
+  contractuels_contrats: 170,
+  contractuels_ouvriers: 180,
+  contractuels_pointages: 190,
+  contractuels_activites: 200,
+  paiement_tariffs: 210,
+  paiement_export_snapshots: 220,
+  paiement_day_overrides: 230,
+};
+
+export function getFkPriorityRank(tableName: string): number {
+  const mapped = TABLE_MAP[tableName] || tableName;
+  return FK_TABLE_PRIORITY[mapped] ?? 500;
+}
+
+export function sortOutboxOpsByFkOrder(ops: OutboxOp[]): OutboxOp[] {
+  return [...ops].sort((a, b) => {
+    const aIsDelete = a.action === 'delete' ? 1 : 0;
+    const bIsDelete = b.action === 'delete' ? 1 : 0;
+    // Traiter les upserts parents avant les deletes enfants
+    if (aIsDelete !== bIsDelete) return aIsDelete - bIsDelete;
+
+    const rankA = getFkPriorityRank(a.table);
+    const rankB = getFkPriorityRank(b.table);
+    if (rankA !== rankB) {
+      // Upserts : parents -> enfants ; Deletes : enfants -> parents
+      return aIsDelete === 0 ? rankA - rankB : rankB - rankA;
+    }
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  });
+}
+
 async function processTypedOutboxQueue(
   queueKey: string,
   options?: SupabaseSyncOptions
@@ -415,8 +470,11 @@ async function processTypedOutboxQueue(
   const okSession = await hasActiveSession(client, options);
   if (!okSession) return result;
 
-  const ops = getOutboxOps(queueKey);
-  if (ops.length === 0) return result;
+  const rawOps = getOutboxOps(queueKey);
+  if (rawOps.length === 0) return result;
+
+  // Ordre FK strict : parents (companies/domaines/serres/ouvriers/taches) avant enfants (affectations/pointages...)
+  const ops = sortOutboxOpsByFkOrder(rawOps);
 
   const confirmedIds: string[] = [];
   const failedIds: string[] = [];
@@ -424,6 +482,9 @@ async function processTypedOutboxQueue(
   for (const op of ops) {
     const tableName = TABLE_MAP[op.table] || op.table;
     if (options?.allowedTables && !options.allowedTables.has(tableName)) {
+      continue;
+    }
+    if (!options?.force && op.nextRetryAt && op.nextRetryAt > Date.now()) {
       continue;
     }
     if (isBlockedSerre23Payload(tableName, op.data)) {
@@ -450,6 +511,12 @@ async function processTypedOutboxQueue(
         result.pushedCount += 1;
       } else if (op.data) {
         const normalized = normalizePayloadForSupabase(tableName, op.data);
+        if (tableName !== 'companies' && !normalized?.company_id && !op.companyId) {
+          throw new Error(`company_id manquant pour ${tableName}/${op.entityId}`);
+        }
+        if (tableName !== 'companies' && !normalized?.company_id && op.companyId) {
+          normalized.company_id = op.companyId;
+        }
         const conflictCol = tableName === 'gazoil_config' ? 'company_id' : 'id';
         const { error } = await upsertWithColumnFallback(client, tableName, normalized, conflictCol);
         if (error) throw error;
@@ -457,11 +524,22 @@ async function processTypedOutboxQueue(
         result.pushedCount += 1;
       }
     } catch (error: any) {
-      const msg = error?.message || String(error);
-      console.warn(`Sync différée échouée (${tableName}/${op.entityId}):`, msg);
+      const classified = classifySyncError(error, {
+        module: `core:${tableName}`,
+        table: tableName,
+        entityId: op.entityId,
+        retryCount: (op.retryCount || 0) + 1,
+      });
+      const msg = classified.message;
+      console.warn(`Sync différée échouée (${tableName}/${op.entityId}) [${classified.code}]:`, msg);
       failedIds.push(op.opId);
       result.failedCount += 1;
-      result.errors.push({ table: tableName, entityId: op.entityId, error: msg });
+      result.errors.push({
+        table: tableName,
+        entityId: op.entityId,
+        error: msg,
+        classified,
+      });
       markOutboxOpsFailed(queueKey, [op.opId], msg);
     }
   }
@@ -496,17 +574,213 @@ export async function syncGazoilQueueToSupabase(
 
 export async function syncQueueToSupabase(options?: SupabaseSyncOptions): Promise<CorePushResult> {
   migrateLegacySyncQueue();
-  const [ptgRes, refRes, gzRes] = await Promise.all([
-    processTypedOutboxQueue(OUTBOX_KEYS.POINTAGE, options),
-    processTypedOutboxQueue(OUTBOX_KEYS.REFERENTIELS, options),
-    processTypedOutboxQueue(OUTBOX_KEYS.GAZOIL, options),
-  ]);
+  // Exécution séquentielle STRICTE selon l'ordre des dépendances FK :
+  // 1) Référentiels (companies -> domaines -> serres -> ouvriers -> taches)
+  // 2) Pointage (ouvrier_domaine_affectations -> tache_serres -> affectations -> pointages)
+  // 3) Gazoil (gazoil_config -> gazoil_mouvements)
+  const refRes = await processTypedOutboxQueue(OUTBOX_KEYS.REFERENTIELS, options);
+  const ptgRes = await processTypedOutboxQueue(OUTBOX_KEYS.POINTAGE, options);
+  const gzRes = await processTypedOutboxQueue(OUTBOX_KEYS.GAZOIL, options);
 
   return {
-    pushedCount: ptgRes.pushedCount + refRes.pushedCount + gzRes.pushedCount,
-    failedCount: ptgRes.failedCount + refRes.failedCount + gzRes.failedCount,
-    errors: [...ptgRes.errors, ...refRes.errors, ...gzRes.errors],
+    pushedCount: refRes.pushedCount + ptgRes.pushedCount + gzRes.pushedCount,
+    failedCount: refRes.failedCount + ptgRes.failedCount + gzRes.failedCount,
+    errors: [...refRes.errors, ...ptgRes.errors, ...gzRes.errors],
   };
+}
+
+/**
+ * Filet de sécurité Admin : détecte les données locales réelles non provisoires qui ne sont ni dans Supabase,
+ * ni déjà dans l'OUTBOX, ni supprimées via tombstone, et les met en file OUTBOX sans régénérer les UUIDs.
+ */
+export async function enqueueUnsyncedLocalEntitiesForAdmin(
+  companyId: string,
+  clientArg?: any,
+  options?: SupabaseSyncOptions
+): Promise<{ queuedCount: number; errors: Array<{ table: string; error: string }> }> {
+  const result: { queuedCount: number; errors: Array<{ table: string; error: string }> } = {
+    queuedCount: 0,
+    errors: [],
+  };
+  if (!companyId || !isOnline(options?.ignoreNavigatorOnline)) return result;
+
+  const client = clientArg || options?.client || supabase;
+  const okSession = await hasActiveSession(client, options);
+  if (!okSession) return result;
+
+  const alreadyQueuedKeySet = new Set<string>();
+  for (const qKey of [
+    OUTBOX_KEYS.REFERENTIELS,
+    OUTBOX_KEYS.POINTAGE,
+    OUTBOX_KEYS.RECOLTE,
+    OUTBOX_KEYS.GAZOIL,
+  ]) {
+    for (const op of getOutboxOps(qKey)) {
+      if (op.entityId) {
+        alreadyQueuedKeySet.add(`${TABLE_MAP[op.table] || op.table}::${op.entityId}`);
+      }
+    }
+  }
+
+  const enqueueIfMissingRemotely = async (
+    tableName: string,
+    queueKey: string,
+    localRows: any[],
+    getEntityId: (r: any) => string,
+    remoteFilter?: Parameters<typeof fetchAllFromSupabase>[2]
+  ) => {
+    if (!Array.isArray(localRows) || localRows.length === 0) return;
+    if (options?.allowedTables && !options.allowedTables.has(tableName)) return;
+
+    const remoteRes = await fetchAllFromSupabase(client, tableName, remoteFilter || { companyId });
+    if (remoteRes.error || !Array.isArray(remoteRes.data)) {
+      if (remoteRes.error) {
+        result.errors.push({ table: tableName, error: remoteRes.error.message || String(remoteRes.error) });
+      }
+      return;
+    }
+
+    const remoteIds = new Set(remoteRes.data.map((r: any) => String(r?.id || r?.company_id || '')));
+    for (const row of localRows) {
+      const id = getEntityId(row);
+      if (!id) continue;
+      if (isBlockedSerre23Payload(tableName, row)) continue;
+      if (remoteIds.has(id)) continue;
+      if (alreadyQueuedKeySet.has(`${tableName}::${id}`)) continue;
+      if (isDeletedTombstone(tableName, id)) continue;
+
+      enqueueOutboxOp(queueKey, {
+        table: tableName,
+        entityId: id,
+        action: 'upsert',
+        data: { ...row, company_id: row.company_id || companyId },
+        companyId,
+      });
+      alreadyQueuedKeySet.add(`${tableName}::${id}`);
+      result.queuedCount += 1;
+    }
+  };
+
+  // 1. Companies
+  const localCompanies = safeReadJson<any[]>(STORAGE_KEYS.COMPANIES, []).filter((c) => c?.id === companyId);
+  if (localCompanies.length > 0 && (!options?.allowedTables || options.allowedTables.has('companies'))) {
+    const compRes = await fetchAllFromSupabase(client, 'companies', { idEquals: companyId });
+    if (!compRes.error && Array.isArray(compRes.data) && !compRes.data.some((c: any) => c.id === companyId)) {
+      if (!alreadyQueuedKeySet.has(`companies::${companyId}`) && !isDeletedTombstone('companies', companyId)) {
+        enqueueOutboxOp(OUTBOX_KEYS.REFERENTIELS, {
+          table: 'companies',
+          entityId: companyId,
+          action: 'upsert',
+          data: localCompanies[0],
+          companyId,
+        });
+        alreadyQueuedKeySet.add(`companies::${companyId}`);
+        result.queuedCount += 1;
+      }
+    }
+  }
+
+  // 2. Domaines & Serres
+  const localDomaines = safeReadJson<any[]>(STORAGE_KEYS.DOMAINES, []).filter(
+    (d) => d?.id && (!d.company_id || d.company_id === companyId)
+  );
+  await enqueueIfMissingRemotely('domaines', OUTBOX_KEYS.REFERENTIELS, localDomaines, (d) => String(d.id));
+
+  const localSerres = safeReadJson<any[]>(STORAGE_KEYS.SERRES, []).filter(
+    (s) => s?.id && s.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('serres', OUTBOX_KEYS.REFERENTIELS, localSerres, (s) => String(s.id));
+
+  // 3. Ouvriers & Tâches réels (exclure démos provisoires)
+  const localOuvriers = safeReadJson<any[]>(STORAGE_KEYS.OUVRIERS, []).filter(
+    (o) => o?.id && o.company_id === companyId && !isProvisionalDefaultOuvrier(o)
+  );
+  await enqueueIfMissingRemotely('ouvriers', OUTBOX_KEYS.REFERENTIELS, localOuvriers, (o) => String(o.id));
+
+  const localTaches = safeReadJson<any[]>(STORAGE_KEYS.TACHES, []).filter(
+    (t) => t?.id && t.company_id === companyId && !isProvisionalDefaultTache(t)
+  );
+  await enqueueIfMissingRemotely('taches', OUTBOX_KEYS.REFERENTIELS, localTaches, (t) => String(t.id));
+
+  // 4. Pointages, Affectations, Ouvrier-Domaine, Tache-Serres
+  const localOda = safeReadJson<any[]>(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, []).filter(
+    (a) => a?.id && a.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('ouvrier_domaine_affectations', OUTBOX_KEYS.POINTAGE, localOda, (a) => String(a.id));
+
+  const localTacheSerres = safeReadJson<any[]>(STORAGE_KEYS.TACHE_SERRES, []).filter(
+    (ts) => ts?.tache_id && ts?.date && (!ts.company_id || ts.company_id === companyId)
+  );
+  if (localTacheSerres.length > 0 && (!options?.allowedTables || options.allowedTables.has('tache_serres'))) {
+    const remoteTsRes = await fetchAllFromSupabase(client, 'tache_serres', { companyId });
+    if (remoteTsRes.error) {
+      result.errors.push({ table: 'tache_serres', error: remoteTsRes.error.message || String(remoteTsRes.error) });
+    } else if (Array.isArray(remoteTsRes.data)) {
+      const remoteTsGroups = new Set(
+        remoteTsRes.data.map((r: any) => `${r.company_id || companyId}__${r.date || ''}__${r.tache_id || ''}`)
+      );
+      for (const cfg of localTacheSerres) {
+        const key = `${cfg.company_id || companyId}__${cfg.date}__${cfg.tache_id}`;
+        if (remoteTsGroups.has(key)) continue;
+        if (alreadyQueuedKeySet.has(`tache_serres::${key}`)) continue;
+        if (isDeletedTombstone('tache_serres', key)) continue;
+        enqueueOutboxOp(OUTBOX_KEYS.POINTAGE, {
+          table: 'tache_serres',
+          entityId: key,
+          action: 'upsert',
+          data: { ...cfg, company_id: cfg.company_id || companyId },
+          companyId,
+        });
+        alreadyQueuedKeySet.add(`tache_serres::${key}`);
+        result.queuedCount += 1;
+      }
+    }
+  }
+
+  const localAffectations = safeReadJson<any[]>(STORAGE_KEYS.AFFECTATIONS, []).filter(
+    (a) => a?.id && a.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('affectations', OUTBOX_KEYS.POINTAGE, localAffectations, (a) => String(a.id));
+
+  const localPointages = safeReadJson<any[]>(STORAGE_KEYS.POINTAGES, []).filter(
+    (p) => p?.id && p.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('pointages', OUTBOX_KEYS.POINTAGE, localPointages, (p) => String(p.id));
+
+  // 4b. Récoltes locales non présentes sur Supabase
+  const localRecoltes = safeReadJson<any[]>(STORAGE_KEYS.RECOLTE, []).filter(
+    (r) => r?.id && r.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('recolte_entries', OUTBOX_KEYS.RECOLTE, localRecoltes, (r) => String(r.id));
+
+  // 5. Gazoil config & mouvements
+  const gzConfigMap = safeReadJson<Record<string, any>>(STORAGE_KEYS.GAZOIL_CONFIG, {});
+  const gzCfg = gzConfigMap?.[companyId];
+  if (gzCfg && (gzCfg.initialSet || Number(gzCfg.stockInitial || 0) > 0)) {
+    if (!options?.allowedTables || options.allowedTables.has('gazoil_config')) {
+      const remoteGz = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
+      if (!remoteGz.error && Array.isArray(remoteGz.data) && remoteGz.data.length === 0) {
+        if (!alreadyQueuedKeySet.has(`gazoil_config::${companyId}`)) {
+          enqueueOutboxOp(OUTBOX_KEYS.GAZOIL, {
+            table: 'gazoil_config',
+            entityId: companyId,
+            action: 'upsert',
+            data: { ...gzCfg, company_id: companyId },
+            companyId,
+          });
+          alreadyQueuedKeySet.add(`gazoil_config::${companyId}`);
+          result.queuedCount += 1;
+        }
+      }
+    }
+  }
+
+  const localGzMvts = safeReadJson<any[]>(STORAGE_KEYS.GAZOIL_MOUVEMENTS, []).filter(
+    (m) => m?.id && m.company_id === companyId
+  );
+  await enqueueIfMissingRemotely('gazoil_mouvements', OUTBOX_KEYS.GAZOIL, localGzMvts, (m) => String(m.id));
+
+  return result;
 }
 
 function groupRemoteTacheSerreRows(companyId: string, rows: any[]): TacheSerreConfig[] {
@@ -558,11 +832,16 @@ export async function pullAllCoreModulesFromSupabase(
   const isAllowed = (table: string) =>
     !options?.allowedTables || options.allowedTables.has(table);
 
+  const pushPullError = (table: string, err: any) => {
+    const classified = classifySyncError(err, { module: `core_pull:${table}`, table });
+    report.errors.push({ table, error: classified.message, classified });
+  };
+
   // 1. Companies
   if (isAllowed('companies')) {
     const res = await fetchAllFromSupabase(client, 'companies', { idEquals: companyId });
     if (res.error) {
-      report.errors.push({ table: 'companies', error: res.error.message || String(res.error) });
+      pushPullError('companies', res.error);
     } else if (res.data && res.data.length > 0) {
       const normalized = res.data.map((r) => normalizeRemoteRowForLocal('companies', r));
       reconcileCompaniesFromRemote(normalized);
@@ -582,10 +861,10 @@ export async function pullAllCoreModulesFromSupabase(
     ]);
 
     if (domRes.error) {
-      report.errors.push({ table: 'domaines', error: domRes.error.message || String(domRes.error) });
+      pushPullError('domaines', domRes.error);
     }
     if (serresRes.error) {
-      report.errors.push({ table: 'serres', error: serresRes.error.message || String(serresRes.error) });
+      pushPullError('serres', serresRes.error);
     }
     const remoteDoms = !domRes.error && Array.isArray(domRes.data) ? domRes.data : undefined;
     const remoteSerres = !serresRes.error && Array.isArray(serresRes.data) ? serresRes.data : [];
@@ -603,7 +882,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('ouvriers')) {
     const res = await fetchAllFromSupabase(client, 'ouvriers', { companyId, orderCol: 'numero', ascending: true });
     if (res.error) {
-      report.errors.push({ table: 'ouvriers', error: res.error.message || String(res.error) });
+      pushPullError('ouvriers', res.error);
     } else if (res.data && res.data.length > 0) {
       const normalized = res.data.map((r) => normalizeRemoteRowForLocal('ouvriers', r));
       reconcileOuvriersFromRemote(companyId, normalized);
@@ -615,7 +894,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('taches')) {
     const res = await fetchAllFromSupabase(client, 'taches', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'taches', error: res.error.message || String(res.error) });
+      pushPullError('taches', res.error);
     } else if (res.data && res.data.length > 0) {
       const normalized = res.data.map((r) => normalizeRemoteRowForLocal('taches', r));
       reconcileTachesFromRemote(companyId, normalized);
@@ -627,7 +906,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('pointages')) {
     const res = await fetchAllFromSupabase(client, 'pointages', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'pointages', error: res.error.message || String(res.error) });
+      pushPullError('pointages', res.error);
     } else if (res.data && res.data.length > 0) {
       reconcilePointagesFromRemote(companyId, res.data);
       report.pulledCounts.pointages = res.data.length;
@@ -638,7 +917,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('affectations')) {
     const res = await fetchAllFromSupabase(client, 'affectations', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'affectations', error: res.error.message || String(res.error) });
+      pushPullError('affectations', res.error);
     } else if (res.data && res.data.length > 0) {
       reconcileAffectationsFromRemote(companyId, res.data);
       report.pulledCounts.affectations = res.data.length;
@@ -649,7 +928,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('tache_serres')) {
     const res = await fetchAllFromSupabase(client, 'tache_serres', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'tache_serres', error: res.error.message || String(res.error) });
+      pushPullError('tache_serres', res.error);
     } else if (res.data && res.data.length > 0) {
       const grouped = groupRemoteTacheSerreRows(companyId, res.data);
       reconcileTacheSerresFromRemote(companyId, grouped);
@@ -661,7 +940,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('recolte_entries')) {
     const res = await fetchAllFromSupabase(client, 'recolte_entries', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'recolte_entries', error: res.error.message || String(res.error) });
+      pushPullError('recolte_entries', res.error);
     } else if (res.data && res.data.length > 0) {
       reconcileRecoltesFromRemote(companyId, res.data);
       report.pulledCounts.recolte_entries = res.data.length;
@@ -672,7 +951,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('heures_supplementaires')) {
     const res = await fetchAllFromSupabase(client, 'heures_supplementaires', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'heures_supplementaires', error: res.error.message || String(res.error) });
+      pushPullError('heures_supplementaires', res.error);
     } else if (res.data && res.data.length > 0) {
       mergeHeuresSupplementairesServerData(res.data);
       report.pulledCounts.heures_supplementaires = res.data.length;
@@ -682,7 +961,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('taches_supplementaires')) {
     const res = await fetchAllFromSupabase(client, 'taches_supplementaires', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'taches_supplementaires', error: res.error.message || String(res.error) });
+      pushPullError('taches_supplementaires', res.error);
     } else if (res.data && res.data.length > 0) {
       mergeTachesSupplementairesServerData(res.data);
       report.pulledCounts.taches_supplementaires = res.data.length;
@@ -693,7 +972,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('gazoil_config')) {
     const res = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'gazoil_config', error: res.error.message || String(res.error) });
+      pushPullError('gazoil_config', res.error);
     } else if (res.data && res.data.length > 0) {
       reconcileGazoilConfigFromRemote(companyId, res.data[0]);
       report.pulledCounts.gazoil_config = res.data.length;
@@ -703,7 +982,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('gazoil_mouvements')) {
     const res = await fetchAllFromSupabase(client, 'gazoil_mouvements', { companyId });
     if (res.error) {
-      report.errors.push({ table: 'gazoil_mouvements', error: res.error.message || String(res.error) });
+      pushPullError('gazoil_mouvements', res.error);
     } else if (res.data && res.data.length > 0) {
       reconcileGazoilMouvementsFromRemote(companyId, res.data);
       report.pulledCounts.gazoil_mouvements = res.data.length;
@@ -714,10 +993,7 @@ export async function pullAllCoreModulesFromSupabase(
   if (isAllowed('ouvrier_domaine_affectations')) {
     const res = await fetchAllFromSupabase(client, 'ouvrier_domaine_affectations', { companyId });
     if (res.error) {
-      report.errors.push({
-        table: 'ouvrier_domaine_affectations',
-        error: res.error.message || String(res.error),
-      });
+      pushPullError('ouvrier_domaine_affectations', res.error);
     } else if (res.data && res.data.length > 0) {
       const normalized = res.data.map((r) =>
         normalizeRemoteRowForLocal('ouvrier_domaine_affectations', r)
@@ -731,17 +1007,30 @@ export async function pullAllCoreModulesFromSupabase(
 }
 
 export function subscribeContractuelsRealtime(companyId: string, onChange: () => void) {
+  if (!isSupabaseConfigured || !companyId) {
+    return () => {};
+  }
   try {
-    const channel = supabase
-      .channel(`public:contractuels:${companyId}`)
-      .on(
+    const tables = [
+      'contractuels_ouvriers',
+      'contractuels_pointages',
+      'contractuels_activites',
+      'contractuels_contrats',
+      'domaines',
+      'serres',
+      'taches',
+    ];
+    let channel = supabase.channel(`public:contractuels:${companyId}`);
+    for (const table of tables) {
+      channel = channel.on(
         'postgres_changes',
-        { event: '*', schema: 'public', filter: `company_id=eq.${companyId}` },
+        { event: '*', schema: 'public', table, filter: `company_id=eq.${companyId}` },
         () => {
           onChange();
         }
-      )
-      .subscribe();
+      );
+    }
+    channel.subscribe();
     return () => {
       supabase.removeChannel(channel);
     };

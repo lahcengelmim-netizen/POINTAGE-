@@ -47,6 +47,8 @@ export const TachesSupplementairesView: React.FC<TachesSupplementairesViewProps>
     );
   }
 
+  const isReadOnly = currentUser?.role === 'lecteur';
+
   return (
     <SupplementairesAdminModule
       currentUser={currentUser}
@@ -56,7 +58,8 @@ export const TachesSupplementairesView: React.FC<TachesSupplementairesViewProps>
       serres={serres}
       selectedDate={selectedDate}
       onSelectDate={onSelectDate}
-      initialTab="taches"
+      initialTab={isReadOnly ? 'recap' : 'taches'}
+      isReadOnly={isReadOnly}
     />
   );
 };

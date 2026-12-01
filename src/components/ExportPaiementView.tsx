@@ -25,13 +25,13 @@ import {
   AlertTriangle,
   RotateCcw,
   Save,
-  Clock,
   History,
   Upload,
   WifiOff,
   Plus,
   Edit2,
   Power,
+  Wrench,
 } from 'lucide-react';
 import {
   AffectationTache,
@@ -56,6 +56,7 @@ import {
   PAIEMENT_TEMPLATE_STORAGE_KEY,
   PaiementExportSnapshot,
   PaiementHoursOverride,
+  PaiementManualAmountOverride,
   PaiementTariffMode,
   PaiementTariffsConfig,
   RecolteVarietyChoice,
@@ -73,6 +74,7 @@ import {
   reexportPaiementSnapshotExcel,
   resetPaiementTariffsToDefaults,
   resolvePauseHours,
+  roundPaiementAmount,
   saveHoursOverridesForDate,
   saveVarietyOverridesForDate,
   syncLoadPaiementDayOverridesFromSupabase,
@@ -157,6 +159,8 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   tacheSerresConfigs,
 }) => {
   const authorized = isAdminPaiementAuthorized(currentUser);
+  const isReadOnly = currentUser?.role === 'lecteur';
+  const canView = authorized || isReadOnly;
   const companyId = currentCompany?.id || currentUser?.company_id || 'cie_lahcen_pointeur';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -208,11 +212,20 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   const [varietyOverrides, setVarietyOverrides] = useState<Record<string, RecolteVarietyChoice>>(() =>
     loadVarietyOverridesForDate(companyId, selectedDate)
   );
+  const [manualPaymentAmounts, setManualPaymentAmounts] = useState<
+    Record<string, PaiementManualAmountOverride>
+  >({});
+  const [manualDraftInputs, setManualDraftInputs] = useState<Record<string, string>>({});
   const [editingRowKey, setEditingRowKey] = useState<string | null>(null);
   const [editHeureDeb, setEditHeureDeb] = useState<string>('07:00');
   const [editHeureFin, setEditHeureFin] = useState<string>('16:00');
   const [editPause, setEditPause] = useState<string>('1');
   const [editCaisses, setEditCaisses] = useState<string>('');
+  const [editSerreIds, setEditSerreIds] = useState<string[]>([]);
+  const [editTacheId, setEditTacheId] = useState<string>('');
+  const [editDomaineId, setEditDomaineId] = useState<string>('');
+  const [quickCaissesDrafts, setQuickCaissesDrafts] = useState<Record<string, string>>({});
+  const [quickFixFeedback, setQuickFixFeedback] = useState<Record<string, string>>({});
 
   // Éditeur de règles tarifaires personnalisées
   const [editingCustomKey, setEditingCustomKey] = useState<string | null>(null);
@@ -238,7 +251,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
 
   // Charger le modèle Excel original (.xlsx) depuis /templates/ ou localStorage
   useEffect(() => {
-    if (!authorized) return;
+    if (!canView) return;
     let cancelled = false;
 
     const loadTemplate = async () => {
@@ -294,7 +307,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [authorized]);
+  }, [canView]);
 
   useEffect(() => {
     const loaded = loadPaiementTariffs(companyId);
@@ -306,7 +319,11 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   useEffect(() => {
     setHoursOverrides(loadHoursOverridesForDate(companyId, selectedDate));
     setVarietyOverrides(loadVarietyOverridesForDate(companyId, selectedDate));
+    setManualPaymentAmounts({});
+    setManualDraftInputs({});
     setEditingRowKey(null);
+    setQuickCaissesDrafts({});
+    setQuickFixFeedback({});
   }, [companyId, selectedDate]);
 
   useEffect(() => {
@@ -314,7 +331,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   }, []);
 
   const loadReadOnlyFromSupabase = useCallback(async () => {
-    if (!authorized || !companyId || !selectedDate) return;
+    if (!canView || !companyId || !selectedDate) return;
     setRemotePointages([]);
     setRemoteAffectations([]);
     setRemoteRecoltes([]);
@@ -392,8 +409,12 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
         setRemoteVerified(true);
       }
 
-      // Pousser d'abord les éventuelles modifications paiement en attente hors ligne
-      await flushPaiementSyncQueue(currentUser, companyId, supabase).catch(() => {});
+      // Pousser d'abord les éventuelles modifications paiement en attente hors ligne (admin uniquement)
+      if (!isReadOnly) {
+        await flushPaiementSyncQueue(currentUser, companyId, supabase).catch((err) => {
+          console.warn('[ExportPaiementView] Échec flush file paiement:', err);
+        });
+      }
 
       // Synchronisation non-destructive des tarifs Admin, historique figé et ajustements du jour
       const [tarSync, snapSync, daySync] = await Promise.all([
@@ -425,7 +446,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     } finally {
       setLoadingRemote(false);
     }
-  }, [authorized, companyId, selectedDate]);
+  }, [canView, isReadOnly, currentUser, companyId, selectedDate]);
 
   useEffect(() => {
     loadReadOnlyFromSupabase();
@@ -554,6 +575,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
       tariffs: savedTariffs,
       hoursOverrides,
       varietyOverrides,
+      manualAmountOverrides: manualPaymentAmounts,
       respectFrozenSnapshot: true,
     });
   }, [
@@ -572,10 +594,11 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     savedTariffs,
     hoursOverrides,
     varietyOverrides,
+    manualPaymentAmounts,
     exportHistory,
   ]);
 
-  if (!authorized) {
+  if (!canView) {
     return (
       <div className="bg-white rounded-2xl p-6 text-center border border-amber-300 shadow-xs space-y-3">
         <div className="w-12 h-12 bg-amber-100 text-amber-800 rounded-2xl flex items-center justify-center mx-auto">
@@ -583,13 +606,14 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
         </div>
         <h2 className="font-bold text-slate-900 text-base">Accès strictement réservé à l’Administrateur</h2>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Le module EXPORT PAIEMENT EXCEL et les paramètres de tarifs sont réservés au compte Administrateur.
+          Le module EXPORT PAIEMENT EXCEL et les paramètres de tarifs sont réservés au compte Administrateur et au rôle Lecteur.
         </p>
       </div>
     );
   }
 
   const handleImportTemplateFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isReadOnly) return;
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -632,6 +656,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   };
 
   const handleSaveTariffs = async (overrideDraft?: PaiementTariffsConfig) => {
+    if (isReadOnly) return;
     const configToSave = overrideDraft || draftTariffs;
     if (
       !Number.isFinite(configToSave.chariotQuantiteRef) ||
@@ -681,6 +706,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   };
 
   const handleSaveCustomRule = async () => {
+    if (isReadOnly) return;
     const linkedTask = mergedTaches.find((t) => t.id === customRuleSelectedTacheId);
     const label = (customRuleLabel || linkedTask?.nom || '').trim();
     const key = (editingCustomKey || linkedTask?.id || label).trim();
@@ -748,6 +774,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   };
 
   const handleToggleCustomRuleActive = async (key: string) => {
+    if (isReadOnly) return;
     const existing = draftTariffs.customTaskTariffs?.[key];
     if (!existing) return;
     const nextDraft: PaiementTariffsConfig = {
@@ -779,6 +806,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   };
 
   const handleResetTariffs = async () => {
+    if (isReadOnly) return;
     const res = resetPaiementTariffsToDefaults(currentUser, companyId);
     if (res.success && res.config) {
       setSavedTariffs(res.config);
@@ -796,7 +824,58 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     }
   };
 
+  const handleManualDraftChange = (rowKey: string, val: string) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    setManualDraftInputs((prev) => ({ ...prev, [rowKey]: val }));
+    setManualPaymentAmounts((prev) => {
+      if (!prev[rowKey]) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+  };
+
+  const handleValidateManualPayment = (rowKey: string) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    const raw = (manualDraftInputs[rowKey] ?? '').replace(',', '.').trim();
+    const amount = Number(raw);
+    if (!raw || !Number.isFinite(amount) || amount < 0) {
+      setExportFeedback({
+        type: 'error',
+        message: "Veuillez saisir un montant valide (>= 0 DH) pour l'ouvrier n°35 avant de valider manuellement.",
+      });
+      return;
+    }
+    setExportFeedback(null);
+    setManualPaymentAmounts((prev) => ({
+      ...prev,
+      [rowKey]: {
+        amount: roundPaiementAmount(amount),
+        validated: true,
+        validatedAt: new Date().toISOString(),
+      },
+    }));
+  };
+
+  const handleResetManualValidation = (rowKey: string) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    setManualPaymentAmounts((prev) => {
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+  };
+
   const handleExportExcel = async () => {
+    if (isReadOnly) return;
+    if (preview.blockedManualPaymentRowsCount > 0) {
+      setExportFeedback({
+        type: 'error',
+        message:
+          "Export bloqué : veuillez saisir le montant du paiement de l'ouvrier n°35 et attendre votre validation manuelle avant de confirmer.",
+      });
+      return;
+    }
     setIsExporting(true);
     setExportFeedback(null);
     try {
@@ -861,7 +940,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   };
 
   const handleVarietyChoice = (rowKey: string, variety: RecolteVarietyChoice) => {
-    if (preview.isHistoricalFrozen) return;
+    if (isReadOnly || preview.isHistoricalFrozen) return;
     const next = { ...varietyOverrides, [rowKey]: variety };
     setVarietyOverrides(next);
     saveVarietyOverridesForDate(companyId, selectedDate, next);
@@ -873,41 +952,188 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
       rowKey,
       { choice: variety },
       isSupabaseConfigured ? supabase : null
-    ).catch(() => {});
+    ).catch((err) => {
+      console.warn('[ExportPaiementView] Échec synchro variety override:', err);
+    });
   };
 
-  const openHoursEditor = (
-    rowKey: string,
-    heureDeb: string,
-    heureFin: string,
-    dureeRep: number | '',
-    caisses?: number | ''
-  ) => {
-    if (preview.isHistoricalFrozen) return;
-    setEditingRowKey(rowKey);
-    setEditHeureDeb(heureDeb || '07:00');
-    setEditHeureFin(heureFin || '16:00');
-    setEditPause(dureeRep === '' ? '0' : String(dureeRep));
-    setEditCaisses(caisses !== undefined && caisses !== '' ? String(caisses) : '');
+  const isCrateMode = (mode: PaiementTariffMode): boolean =>
+    mode === 'CAISSE_SEUIL' || mode === 'RECOLTE_COEFF' || mode === 'RECOLTE_UNITE';
+
+  const patchRowOverride = (rowKey: string, patch: Partial<PaiementHoursOverride>) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    const current = hoursOverrides[rowKey] || {};
+    const merged: PaiementHoursOverride = { ...current, ...patch };
+    (Object.keys(merged) as Array<keyof PaiementHoursOverride>).forEach((k) => {
+      if (merged[k] === undefined || merged[k] === '') {
+        delete merged[k];
+      }
+    });
+    const next = {
+      ...hoursOverrides,
+      [rowKey]: merged,
+    };
+    setHoursOverrides(next);
+    saveHoursOverridesForDate(companyId, selectedDate, next);
+    syncSavePaiementDayOverrideToSupabase(
+      currentUser,
+      companyId,
+      selectedDate,
+      'hours',
+      rowKey,
+      merged,
+      isSupabaseConfigured ? supabase : null
+    ).catch((err) => {
+      console.warn('[ExportPaiementView] Échec synchro hours override:', err);
+    });
   };
 
-  const saveRowHours = (rowKey: string, allowCaissesOverride: boolean) => {
-    if (preview.isHistoricalFrozen) return;
+  const handleQuickSaveCaisses = (rowKey: string, requirePositive: boolean) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    const raw = (quickCaissesDrafts[rowKey] ?? '').replace(',', '.').trim();
+    const parsed = Number(raw);
+    if (!raw || !Number.isFinite(parsed) || (requirePositive ? parsed <= 0 : parsed < 0)) {
+      setQuickFixFeedback((prev) => ({
+        ...prev,
+        [rowKey]: requirePositive
+          ? 'Veuillez saisir un nombre de caisses strictement supérieur à 0.'
+          : 'Veuillez saisir un nombre de caisses valide (>= 0).',
+      }));
+      return;
+    }
+    setQuickFixFeedback((prev) => {
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+    patchRowOverride(rowKey, { caisses: parsed });
+  };
+
+  const matchSerreId = (token: string): string => {
+    const clean = token.trim();
+    if (!clean) return '';
+    if (clean === PAIEMENT_ALL_SERRES_LABEL || clean === '__ALL__') {
+      return PAIEMENT_ALL_SERRES_LABEL;
+    }
+    const found = mergedSerres.find(
+      (s) =>
+        s.id === clean ||
+        s.code?.toUpperCase() === clean.toUpperCase() ||
+        s.nom?.toUpperCase() === clean.toUpperCase()
+    );
+    if (found) return found.id;
+    const m = clean.match(/S0*(\d+)$/i);
+    if (m) {
+      const num = parseInt(m[1], 10);
+      const byNum = mergedSerres.find((s) => s.ordre === num);
+      if (byNum) return byNum.id;
+    }
+    return clean;
+  };
+
+  const toggleEditSerre = (idOrAll: string) => {
+    setEditSerreIds((prev) => {
+      if (idOrAll === PAIEMENT_ALL_SERRES_LABEL) {
+        return prev.includes(PAIEMENT_ALL_SERRES_LABEL) ? [] : [PAIEMENT_ALL_SERRES_LABEL];
+      }
+      const withoutAll = prev.filter((x) => x !== PAIEMENT_ALL_SERRES_LABEL);
+      return withoutAll.includes(idOrAll)
+        ? withoutAll.filter((x) => x !== idOrAll)
+        : [...withoutAll, idOrAll];
+    });
+  };
+
+  const openRowEditor = (row: (typeof preview.rows)[number]) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    const existingOvr = hoursOverrides[row.rowKey];
+    setEditingRowKey(row.rowKey);
+    setEditHeureDeb(row.heureDeb || '07:00');
+    setEditHeureFin(row.heureFin || '16:00');
+    setEditPause(row.dureeRep === '' ? '0' : String(row.dureeRep));
+    const currentCaisses = existingOvr?.caisses ?? row.quantiteMetrique;
+    setEditCaisses(currentCaisses !== undefined && currentCaisses !== '' ? String(currentCaisses) : '');
+
+    let initialSerres: string[] = [];
+    if (Array.isArray(existingOvr?.serreIds) && existingOvr.serreIds.length > 0) {
+      initialSerres = existingOvr.serreIds.map(matchSerreId).filter(Boolean);
+    } else if (existingOvr?.serreId) {
+      initialSerres = existingOvr.serreId
+        .split(/[,+]/)
+        .map(matchSerreId)
+        .filter(Boolean);
+    } else if (
+      row.serreId === PAIEMENT_ALL_SERRES_LABEL &&
+      (!row.serreCodes || row.serreCodes.length === 0)
+    ) {
+      initialSerres = [PAIEMENT_ALL_SERRES_LABEL];
+    } else if (Array.isArray(row.serreCodes) && row.serreCodes.length > 0) {
+      initialSerres = row.serreCodes.map(matchSerreId).filter(Boolean);
+    } else if (row.serreId) {
+      initialSerres = [matchSerreId(row.serreId)].filter(Boolean);
+    }
+    setEditSerreIds(Array.from(new Set(initialSerres)));
+    setEditTacheId(existingOvr?.tacheId || row.tacheId || '');
+    setEditDomaineId(existingOvr?.domaineId || row.domaineId || '');
+    setQuickFixFeedback((prev) => {
+      if (!prev[row.rowKey]) return prev;
+      const next = { ...prev };
+      delete next[row.rowKey];
+      return next;
+    });
+  };
+
+  const saveRowHours = (row: (typeof preview.rows)[number]) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    const allowCaissesOverride = isCrateMode(row.mode);
     const pauseNum = Math.max(0, Number(editPause) || 0);
+    const existing = hoursOverrides[row.rowKey] || {};
+
+    let nextCaisses: number | undefined = existing.caisses;
+    if (allowCaissesOverride) {
+      if (editCaisses.trim() !== '') {
+        const parsedCaisses = Number(editCaisses.replace(',', '.'));
+        if (!Number.isFinite(parsedCaisses) || parsedCaisses < 0) {
+          setQuickFixFeedback((prev) => ({
+            ...prev,
+            [row.rowKey]: 'Nombre de caisses invalide (>= 0 requis).',
+          }));
+          return;
+        }
+        nextCaisses = parsedCaisses;
+      } else {
+        nextCaisses = undefined;
+      }
+    }
+
+    const cleanedSerreIds = Array.from(new Set(editSerreIds.map((s) => s.trim()).filter(Boolean)));
+
     const overridePayload: PaiementHoursOverride = {
+      ...existing,
       heureDeb: editHeureDeb || '07:00',
       heureFin: editHeureFin || '16:00',
       dureeRep: pauseNum,
+      caisses: nextCaisses,
+      serreId: undefined,
+      serreIds: cleanedSerreIds.length > 0 ? cleanedSerreIds : undefined,
+      tacheId: editTacheId && editTacheId !== row.tacheId ? editTacheId : existing.tacheId,
+      domaineId: editDomaineId && editDomaineId !== row.domaineId ? editDomaineId : existing.domaineId,
     };
-    if (allowCaissesOverride && editCaisses.trim() !== '') {
-      const parsedCaisses = Number(editCaisses.replace(',', '.'));
-      if (Number.isFinite(parsedCaisses) && parsedCaisses >= 0) {
-        overridePayload.caisses = parsedCaisses;
-      }
-    }
+
+    delete overridePayload.serreId;
+    if (!overridePayload.serreIds) delete overridePayload.serreIds;
+    if (!overridePayload.tacheId) delete overridePayload.tacheId;
+    if (!overridePayload.domaineId) delete overridePayload.domaineId;
+    if (overridePayload.caisses === undefined) delete overridePayload.caisses;
+
+    setQuickFixFeedback((prev) => {
+      const next = { ...prev };
+      delete next[row.rowKey];
+      return next;
+    });
+
     const next = {
       ...hoursOverrides,
-      [rowKey]: overridePayload,
+      [row.rowKey]: overridePayload,
     };
     setHoursOverrides(next);
     saveHoursOverridesForDate(companyId, selectedDate, next);
@@ -917,19 +1143,27 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
       companyId,
       selectedDate,
       'hours',
-      rowKey,
+      row.rowKey,
       overridePayload,
       isSupabaseConfigured ? supabase : null
-    ).catch(() => {});
+    ).catch((err) => {
+      console.warn('[ExportPaiementView] Échec synchro hours override:', err);
+    });
   };
 
   const clearRowHours = (rowKey: string) => {
-    if (preview.isHistoricalFrozen) return;
+    if (isReadOnly || preview.isHistoricalFrozen) return;
     const next = { ...hoursOverrides };
     delete next[rowKey];
     setHoursOverrides(next);
     saveHoursOverridesForDate(companyId, selectedDate, next);
     setEditingRowKey(null);
+    setQuickFixFeedback((prev) => {
+      if (!prev[rowKey]) return prev;
+      const copy = { ...prev };
+      delete copy[rowKey];
+      return copy;
+    });
     syncSavePaiementDayOverrideToSupabase(
       currentUser,
       companyId,
@@ -938,7 +1172,9 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
       rowKey,
       null,
       isSupabaseConfigured ? supabase : null
-    ).catch(() => {});
+    ).catch((err) => {
+      console.warn('[ExportPaiementView] Échec suppression hours override:', err);
+    });
   };
 
   const handleTariffInput = (key: keyof typeof DEFAULT_PAIEMENT_TARIFFS, raw: string) => {
@@ -950,13 +1186,16 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     }));
   };
 
+  const manualValidationRows = preview.rows.filter((r) => r.requiresManualPaymentValidation);
+
   const canRunExport =
     !isExporting &&
     templateStatus.state === 'ready' &&
     Boolean(templateBuffer) &&
     preview.rows.length > 0 &&
     preview.blockedVarietyRowsCount === 0 &&
-    preview.blockedMissingQuantityRowsCount === 0;
+    preview.blockedMissingQuantityRowsCount === 0 &&
+    preview.blockedManualPaymentRowsCount === 0;
 
   return (
     <div className="space-y-3 pb-24">
@@ -1015,22 +1254,35 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
               <p className="text-[11px] opacity-90 break-words">{templateStatus.message}</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="min-h-[40px] px-3 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-[11px] flex items-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{templateStatus.state === 'ready' ? 'Remplacer .xlsx' : 'Importer .xlsx'}</span>
-          </button>
+          {!isReadOnly && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="min-h-[40px] px-3 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-[11px] flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{templateStatus.state === 'ready' ? 'Remplacer .xlsx' : 'Importer .xlsx'}</span>
+            </button>
+          )}
         </div>
 
         {/* Alerte explicite d'erreur Supabase (jamais de faux vide silencieux) */}
         {remoteLoadError && (
-          <div className="rounded-xl bg-red-50 border border-red-300 p-3 text-xs text-red-950 space-y-1.5">
-            <div className="flex items-start gap-2 font-bold">
-              <WifiOff className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-              <span>{remoteLoadError.message}</span>
+          <div className="rounded-xl bg-red-50 border border-red-300 p-3 text-xs text-red-950 space-y-2">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 font-bold">
+                <WifiOff className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                <span>{remoteLoadError.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={loadReadOnlyFromSupabase}
+                disabled={loadingRemote}
+                className="min-h-[34px] px-2.5 rounded-lg bg-red-700 hover:bg-red-800 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingRemote ? 'animate-spin' : ''}`} />
+                <span>Réessayer</span>
+              </button>
             </div>
             {preview.rows.length > 0 && (
               <p className="text-[11px] font-semibold text-amber-900 bg-amber-100/80 border border-amber-300 rounded-lg px-2 py-1">
@@ -1116,20 +1368,128 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           </div>
         </div>
 
-        {/* Bouton principal Export Excel */}
-        <button
-          type="button"
-          onClick={handleExportExcel}
-          disabled={!canRunExport}
-          className={`w-full min-h-[48px] px-4 rounded-xl font-black text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer shadow-xs ${
-            !canRunExport
-              ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
-          }`}
-        >
-          <Download className="w-5 h-5" />
-          <span>{isExporting ? 'Génération Excel en cours...' : 'EXPORT PAIEMENT EXCEL (.xlsx)'}</span>
-        </button>
+        {/* Demande obligatoire du montant de paiement et validation manuelle pour l'ouvrier n°35 */}
+        {manualValidationRows.length > 0 && !preview.isHistoricalFrozen && !isReadOnly && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-black text-amber-950">
+                  Validation manuelle requise — Ouvrier n°35
+                </p>
+                <p className="text-[11px] text-amber-900">
+                  Saisissez le montant du paiement de l’ouvrier n°35 et validez manuellement avant de confirmer l’export.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {manualValidationRows.map((row) => {
+                const validatedEntry = manualPaymentAmounts[row.rowKey];
+                const isValidated = Boolean(validatedEntry?.validated);
+                const draftVal =
+                  manualDraftInputs[row.rowKey] ??
+                  (isValidated ? String(validatedEntry.amount) : '');
+                return (
+                  <div
+                    key={row.rowKey}
+                    className={`rounded-xl border p-2.5 space-y-2 ${
+                      isValidated
+                        ? 'bg-emerald-50 border-emerald-300'
+                        : 'bg-white border-amber-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="font-black text-emerald-900 tabular-nums mr-1.5">
+                          {row.ouvrierId}
+                        </span>
+                        <span className="font-bold text-slate-900">{row.nomOuvrier}</span>
+                        <span className="text-[11px] text-slate-600 ml-1.5">
+                          · DT = {row.domaineShort} ({row.DT}) · {row.tache}
+                        </span>
+                      </div>
+                      {isValidated ? (
+                        <span className="text-[11px] font-black text-emerald-800 shrink-0">
+                          Validé : {formatDHDisplay(validatedEntry.amount)} DH
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-bold text-amber-800 shrink-0">
+                          En attente
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        inputMode="decimal"
+                        value={draftVal}
+                        onChange={(e) => handleManualDraftChange(row.rowKey, e.target.value)}
+                        placeholder="Montant du paiement n°35 (DH)"
+                        aria-label={`Montant du paiement pour ${row.ouvrierId}`}
+                        className="flex-1 min-h-[40px] px-3 rounded-lg border border-slate-300 bg-white text-sm font-black text-slate-900 tabular-nums focus:outline-none focus:border-emerald-600"
+                      />
+                      {isValidated ? (
+                        <button
+                          type="button"
+                          onClick={() => handleResetManualValidation(row.rowKey)}
+                          className="min-h-[40px] px-3 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-xs cursor-pointer shrink-0"
+                        >
+                          Modifier
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleValidateManualPayment(row.rowKey)}
+                          className="min-h-[40px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Valider manuellement</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Bouton principal Export Excel (Administrateur uniquement) */}
+        {!isReadOnly && (
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={!canRunExport}
+              className={`w-full min-h-[48px] px-4 rounded-xl font-black text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer shadow-xs ${
+                !canRunExport
+                  ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                  : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+              }`}
+            >
+              <Download className="w-5 h-5" />
+              <span>
+                {isExporting
+                  ? 'Génération Excel en cours...'
+                  : 'VALIDER ET EXPORTER PAIEMENT EXCEL (.xlsx)'}
+              </span>
+            </button>
+            {!canRunExport &&
+              !preview.isHistoricalFrozen &&
+              preview.rows.length > 0 &&
+              (preview.blockedVarietyRowsCount > 0 ||
+                preview.blockedMissingQuantityRowsCount > 0 ||
+                preview.blockedManualPaymentRowsCount > 0) && (
+                <p className="text-[11px] font-semibold text-amber-800 text-center">
+                  Complétez les lignes bloquées ou à valider directement ci-dessous pour exporter.
+                </p>
+              )}
+          </div>
+        )}
 
         {exportFeedback && (
           <div
@@ -1147,39 +1507,11 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
             <span>{exportFeedback.message}</span>
           </div>
         )}
-
-        {preview.blockedMissingQuantityRowsCount > 0 && (
-          <div className="rounded-xl bg-red-50 border border-red-300 p-3 text-xs text-red-950 space-y-1.5">
-            <div className="flex items-start gap-2 font-black">
-              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-              <span>
-                Export bloqué : {preview.blockedMissingQuantityRowsCount} ouvrier(s) en Récolte sans saisie individuelle de caisses (&gt; 0).
-              </span>
-            </div>
-            <ul className="list-disc pl-5 space-y-0.5 text-[11px] font-semibold text-red-900">
-              {preview.blockedMissingQuantityWorkers.map((w, i) => (
-                <li key={`${w.ouvrierId}_${i}`}>
-                  <strong>{w.nomOuvrier}</strong> ({w.tache}) : {w.reason}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {preview.warnings.length > 0 && (
-          <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">
-            {preview.warnings.map((w, idx) => (
-              <div key={idx} className="flex items-start gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
-                <span>{w}</span>
-              </div>
-            ))}
-          </div>
-        )}
       </section>
 
       {/* Paramètres des tarifs de paiement (Admin uniquement) */}
-      <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+      {!isReadOnly && (
+        <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <button
           type="button"
           onClick={() => setShowTariffSettings((s) => !s)}
@@ -1285,7 +1617,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
             </div>
 
             <p className="text-[11px] text-slate-500">
-              Règle Chariot &amp; Transfert Caisse : 0 &lt; qté ≤ Qté réf ⇒ Tarif réf (ex. 400 c. = 95 DH) ; qté &gt; Qté réf ⇒ prorata (500 c. = 118,75 DH ; 600 c. = 142,50 DH).
+              Règle Chariot &amp; Transfert Caisse : unité PLATEAUX · tarif exceptionnel = Tarif réf / Qté réf (ex. 95 / 400 = 0,2375 DH / plateau) × nombre de plateaux (quel que soit le nombre).
             </p>
 
             {tariffFeedback && (
@@ -1543,6 +1875,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Détail des paiements calculés (Ouvriers pointés dans Pointage Matin) */}
       <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
@@ -1598,10 +1931,13 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                        <span>{row.tache} · {row.domaineShort}</span>
+                        <span>{row.tache} · DT : {row.domaineShort} ({row.DT})</span>
                         {row.serreId === PAIEMENT_ALL_SERRES_LABEL ? (
                           <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900">
                             {PAIEMENT_ALL_SERRES_LABEL}
+                            {row.serreCodes && row.serreCodes.length > 1
+                              ? ` (${row.serreCodes.join(', ')})`
+                              : ''}
                           </span>
                         ) : row.serreId ? (
                           <span>· {row.serreId}</span>
@@ -1614,7 +1950,9 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                     </div>
                     <div className="text-right shrink-0">
                       <p className="text-sm font-black text-slate-900 tabular-nums">
-                        {row.needsVarietySelection || row.missingQuantityBlocked
+                        {row.manualPaymentBlocked
+                          ? 'À valider'
+                          : row.needsVarietySelection || row.missingQuantityBlocked
                           ? 'Bloqué'
                           : `${formatDHDisplay(row.remuneration)} DH`}
                       </p>
@@ -1624,17 +1962,116 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                     </div>
                   </div>
 
-                  {row.missingQuantityBlocked && (
-                    <div className="rounded-xl bg-red-50 border border-red-300 p-2 text-[11px] font-bold text-red-900 flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 text-red-700 shrink-0 mt-0.5" />
+                  {row.manualPaymentBlocked && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-300 p-2 text-[11px] font-bold text-amber-950 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
                       <span>
-                        {row.missingQuantityReason || 'Saisie individuelle des caisses obligatoire (> 0).'}
+                        {row.manualPaymentReason || "Saisie du montant et validation manuelle requises pour l'ouvrier n°35 avant confirmation."}
                       </span>
                     </div>
                   )}
 
+                  {row.missingQuantityBlocked && (
+                    <div className="rounded-xl bg-red-50 border border-red-300 p-2.5 text-[11px] text-red-950 space-y-2">
+                      <div className="font-bold flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-red-700 shrink-0 mt-0.5" />
+                        <span>
+                          {row.missingQuantityReason || 'Saisie individuelle des caisses obligatoire (> 0).'}
+                        </span>
+                      </div>
+                      {!preview.isHistoricalFrozen && !isReadOnly && (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="1"
+                            step="any"
+                            inputMode="decimal"
+                            value={
+                              quickCaissesDrafts[row.rowKey] ??
+                              (hoursOverrides[row.rowKey]?.caisses !== undefined
+                                ? String(hoursOverrides[row.rowKey].caisses)
+                                : '')
+                            }
+                            onChange={(e) =>
+                              setQuickCaissesDrafts((prev) => ({
+                                ...prev,
+                                [row.rowKey]: e.target.value,
+                              }))
+                            }
+                            placeholder="Nombre de caisses (> 0)"
+                            className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-red-300 bg-white text-xs font-black text-slate-900 tabular-nums"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleQuickSaveCaisses(row.rowKey, true)}
+                            className="min-h-[36px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                          >
+                            Enregistrer
+                          </button>
+                        </div>
+                      )}
+                      {quickFixFeedback[row.rowKey] && (
+                        <p className="text-[11px] font-bold text-red-700">
+                          {quickFixFeedback[row.rowKey]}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {!row.missingQuantityBlocked &&
+                    row.mode === 'CAISSE_SEUIL' &&
+                    row.quantiteMetrique === '' &&
+                    !row.requiresManualPaymentValidation &&
+                    !preview.isHistoricalFrozen &&
+                    !isReadOnly && (
+                      <div className="rounded-xl bg-amber-50 border border-amber-300 p-2.5 text-[11px] text-amber-950 space-y-2">
+                        <div className="font-bold flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                          <span>
+                            {row.uniteMetrique === 'PLATEAUX'
+                              ? 'Aucun plateau saisi (0 DH) — saisissez les plateaux :'
+                              : 'Aucune caisse saisie (0 DH) — saisissez les caisses :'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            inputMode="decimal"
+                            value={
+                              quickCaissesDrafts[row.rowKey] ??
+                              (hoursOverrides[row.rowKey]?.caisses !== undefined
+                                ? String(hoursOverrides[row.rowKey].caisses)
+                                : '')
+                            }
+                            onChange={(e) =>
+                              setQuickCaissesDrafts((prev) => ({
+                                ...prev,
+                                [row.rowKey]: e.target.value,
+                              }))
+                            }
+                            placeholder={row.uniteMetrique === 'PLATEAUX' ? 'Nombre de plateaux' : 'Nombre de caisses'}
+                            className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-amber-300 bg-white text-xs font-black text-slate-900 tabular-nums"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleQuickSaveCaisses(row.rowKey, false)}
+                            className="min-h-[36px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                          >
+                            Enregistrer
+                          </button>
+                        </div>
+                        {quickFixFeedback[row.rowKey] && (
+                          <p className="text-[11px] font-bold text-red-700">
+                            {quickFixFeedback[row.rowKey]}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                   {/* Sélection explicite requise uniquement si tâche générique RECOLTE sans variété certaine */}
-                  {row.needsVarietySelection && !preview.isHistoricalFrozen && (
+                  {row.needsVarietySelection && !preview.isHistoricalFrozen && !isReadOnly && (
                     <div className="rounded-xl bg-amber-50 border border-amber-300 p-2.5 flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-amber-900">
                         Variété requise pour calculer :
@@ -1659,13 +2096,18 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                   )}
 
                   <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
-                    <div className="flex items-center gap-3 tabular-nums">
+                    <div className="flex items-center gap-3 tabular-nums flex-wrap">
                       <span>
                         {row.heureDeb}–{row.heureFin} (pause {row.dureeRep}h · {row.dureeTravaillee}h)
                       </span>
                       {typeof row.quantiteMetrique === 'number' && (
                         <span className="font-bold text-emerald-800">
-                          {row.mode === 'CAISSE_SEUIL' ? 'Caisses' : 'Récolte'} : {row.quantiteMetrique}
+                          {row.mode === 'CAISSE_SEUIL'
+                            ? row.uniteMetrique === 'PLATEAUX'
+                              ? 'Plateaux'
+                              : 'Caisses'
+                            : 'Récolte'}{' '}
+                          : {row.quantiteMetrique}
                         </span>
                       )}
                       {row.coefficient !== '' && (
@@ -1675,30 +2117,32 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                       )}
                     </div>
 
-                    {!preview.isHistoricalFrozen && (
+                    {!preview.isHistoricalFrozen && !isReadOnly && (
                       <button
                         type="button"
                         onClick={() =>
-                          isEditing
-                            ? setEditingRowKey(null)
-                            : openHoursEditor(
-                                row.rowKey,
-                                row.heureDeb,
-                                row.heureFin,
-                                row.dureeRep,
-                                hoursOverrides[row.rowKey]?.caisses ?? row.quantiteMetrique
-                              )
+                          isEditing ? setEditingRowKey(null) : openRowEditor(row)
                         }
-                        className="min-h-[34px] px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold flex items-center gap-1 cursor-pointer"
+                        className={`min-h-[34px] px-2.5 rounded-lg font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
+                          hasCustomHours
+                            ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        }`}
                       >
-                        <Clock className="w-3.5 h-3.5" />
-                        <span>{hasCustomHours ? 'Ajusté' : row.mode === 'CAISSE_SEUIL' ? 'Heures / Caisses' : 'Heures'}</span>
+                        <Wrench className="w-3.5 h-3.5" />
+                        <span>
+                          {hasCustomHours
+                            ? 'Corrigé'
+                            : isCrateMode(row.mode)
+                            ? 'Corriger / Caisses'
+                            : 'Corriger'}
+                        </span>
                       </button>
                     )}
                   </div>
 
-                  {isEditing && (
-                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5 space-y-2">
+                  {isEditing && !isReadOnly && (
+                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
                       <div className="grid grid-cols-3 gap-2">
                         <div>
                           <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
@@ -1736,9 +2180,8 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                           />
                         </div>
                       </div>
-                      {(row.mode === 'CAISSE_SEUIL' ||
-                        (row.category === 'CUSTOM' &&
-                          (row.mode === 'RECOLTE_UNITE' || row.mode === 'RECOLTE_COEFF'))) && (
+
+                      {isCrateMode(row.mode) && (
                         <div>
                           <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
                             Nombre de caisses ({row.tache})
@@ -1746,14 +2189,113 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                           <input
                             type="number"
                             min="0"
-                            step="1"
+                            step="any"
                             value={editCaisses}
                             onChange={(e) => setEditCaisses(e.target.value)}
-                            placeholder="Ex: 400"
+                            placeholder="Ex: 35"
                             className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 bg-white text-xs font-bold"
                           />
                         </div>
                       )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Tâche
+                          </label>
+                          <select
+                            value={editTacheId}
+                            onChange={(e) => setEditTacheId(e.target.value)}
+                            className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-900"
+                          >
+                            <option value="">{row.tache || 'TRAVAIL NORMAL'}</option>
+                            {mergedTaches.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.nom} {t.code ? `(${t.code})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                            Domaine réel (DT)
+                          </label>
+                          <select
+                            value={editDomaineId}
+                            onChange={(e) => setEditDomaineId(e.target.value)}
+                            className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-900"
+                          >
+                            {mergedDomaines.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.nom}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-[10px] font-bold text-slate-600">
+                            Serres (choix multiple)
+                          </label>
+                          <span className="text-[10px] font-bold text-emerald-800">
+                            {editSerreIds.includes(PAIEMENT_ALL_SERRES_LABEL)
+                              ? PAIEMENT_ALL_SERRES_LABEL
+                              : editSerreIds.length > 1
+                              ? `${editSerreIds.length} serres → ${PAIEMENT_ALL_SERRES_LABEL}`
+                              : editSerreIds.length === 1
+                              ? '1 serre sélectionnée'
+                              : 'Pointage par défaut'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1.5 rounded-lg border border-slate-200 bg-white">
+                          <button
+                            type="button"
+                            onClick={() => toggleEditSerre(PAIEMENT_ALL_SERRES_LABEL)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                              editSerreIds.includes(PAIEMENT_ALL_SERRES_LABEL)
+                                ? 'bg-emerald-700 border-emerald-700 text-white'
+                                : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {PAIEMENT_ALL_SERRES_LABEL}
+                          </button>
+                          {[...mergedSerres]
+                            .sort((a, b) => {
+                              const aMatch = a.domaine_id === (editDomaineId || row.domaineId) ? 0 : 1;
+                              const bMatch = b.domaine_id === (editDomaineId || row.domaineId) ? 0 : 1;
+                              if (aMatch !== bMatch) return aMatch - bMatch;
+                              return (a.ordre || 0) - (b.ordre || 0);
+                            })
+                            .map((s) => {
+                              const selected = editSerreIds.includes(s.id);
+                              return (
+                                <button
+                                  key={s.id}
+                                  type="button"
+                                  onClick={() => toggleEditSerre(s.id)}
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                                    selected
+                                      ? 'bg-emerald-700 border-emerald-700 text-white'
+                                      : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {selected ? '✓ ' : ''}
+                                  {s.code || s.nom}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+
+                      {quickFixFeedback[row.rowKey] && (
+                        <p className="text-[11px] font-bold text-red-700">
+                          {quickFixFeedback[row.rowKey]}
+                        </p>
+                      )}
+
                       <div className="flex items-center justify-between text-[11px] text-slate-600">
                         <span className="tabular-nums">
                           Durée calculée :{' '}
@@ -1778,14 +2320,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                           )}
                           <button
                             type="button"
-                            onClick={() =>
-                              saveRowHours(
-                                row.rowKey,
-                                row.mode === 'CAISSE_SEUIL' ||
-                                  (row.category === 'CUSTOM' &&
-                                    (row.mode === 'RECOLTE_UNITE' || row.mode === 'RECOLTE_COEFF'))
-                              )
-                            }
+                            onClick={() => saveRowHours(row)}
                             className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-bold cursor-pointer"
                           >
                             Appliquer

@@ -9,6 +9,7 @@ import { Calendar, Download, WifiOff, Clock, RefreshCw, Eye } from 'lucide-react
 import { Company, UserAccount } from '../types';
 import { usePWAInstall, useOnlineStatus } from '../hooks/usePWAInstall';
 import { formatDateJJMM } from '../utils/whatsappFormatter';
+import { SyncSummaryStatus } from '../services/syncOutbox';
 
 interface HeaderProps {
   currentCompany?: Company;
@@ -21,9 +22,12 @@ interface HeaderProps {
   currentUser?: UserAccount;
   onOpenLoginModal?: () => void;
   pendingSyncCount?: number;
+  failedSyncCount?: number;
+  syncStatus?: SyncSummaryStatus;
   lastSyncAt?: string | null;
   isSyncing?: boolean;
   onForceSync?: () => void;
+  onOpenSyncPanel?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -34,9 +38,12 @@ export const Header: React.FC<HeaderProps> = ({
   currentUser,
   onOpenLoginModal,
   pendingSyncCount = 0,
+  failedSyncCount = 0,
+  syncStatus,
   lastSyncAt = null,
   isSyncing = false,
   onForceSync,
+  onOpenSyncPanel,
 }) => {
   const { isInstallable, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -76,28 +83,56 @@ export const Header: React.FC<HeaderProps> = ({
               {isOnline ? (
                 <button
                   type="button"
-                  onClick={() => onForceSync && onForceSync()}
-                  disabled={isSyncing}
-                  className="inline-flex items-center gap-1 text-[9px] font-semibold bg-emerald-900/80 hover:bg-emerald-950 text-emerald-300 px-1.5 py-0.5 rounded-full border border-emerald-700/60 shrink-0 cursor-pointer disabled:opacity-70"
-                  title={lastSyncLabel ? `Dernière synchro : ${lastSyncLabel} — Cliquer pour synchroniser` : 'Synchroniser maintenant'}
+                  onClick={() => (onOpenSyncPanel ? onOpenSyncPanel() : onForceSync && onForceSync())}
+                  disabled={isSyncing && !onOpenSyncPanel}
+                  className={`inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded-full border shrink-0 cursor-pointer disabled:opacity-70 ${
+                    failedSyncCount > 0 || syncStatus === 'ERROR'
+                      ? 'bg-red-600 text-white border-red-400'
+                      : pendingSyncCount > 0 || syncStatus === 'PENDING'
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : syncStatus === 'SYNCED'
+                          ? 'bg-emerald-900/80 hover:bg-emerald-950 text-emerald-300 border-emerald-700/60'
+                          : 'bg-emerald-900/60 hover:bg-emerald-950 text-emerald-100 border-emerald-700/50'
+                  }`}
+                  title={lastSyncLabel ? `Dernière synchro réussie : ${lastSyncLabel} — Cliquer pour détails` : 'État de synchronisation'}
                 >
                   {isSyncing ? (
-                    <RefreshCw className="w-2.5 h-2.5 animate-spin text-emerald-300" />
+                    <RefreshCw className="w-2.5 h-2.5 animate-spin text-current" />
                   ) : (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        failedSyncCount > 0 || syncStatus === 'ERROR'
+                          ? 'bg-white'
+                          : pendingSyncCount > 0 || syncStatus === 'PENDING'
+                            ? 'bg-slate-900'
+                            : 'bg-emerald-400'
+                      }`}
+                    />
                   )}
-                  <span>{isSyncing ? 'Synchro...' : 'En ligne'}</span>
+                  <span>
+                    {isSyncing
+                      ? 'Synchro...'
+                      : failedSyncCount > 0 || syncStatus === 'ERROR'
+                        ? `Erreur synchro (${failedSyncCount || '!'})`
+                        : syncStatus === 'SYNCED' && pendingSyncCount === 0
+                          ? 'Synchronisé'
+                          : 'En ligne'}
+                  </span>
                 </button>
               ) : (
-                <span className="inline-flex items-center gap-1 text-[9px] font-black bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full shrink-0 shadow-2xs">
+                <button
+                  type="button"
+                  onClick={() => onOpenSyncPanel && onOpenSyncPanel()}
+                  className="inline-flex items-center gap-1 text-[9px] font-black bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full shrink-0 shadow-2xs cursor-pointer"
+                >
                   <WifiOff className="w-2.5 h-2.5" />
                   <span>Hors connexion</span>
-                </span>
+                </button>
               )}
               {pendingSyncCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => isOnline && onForceSync && onForceSync()}
+                  onClick={() => (onOpenSyncPanel ? onOpenSyncPanel() : isOnline && onForceSync && onForceSync())}
                   className="inline-flex items-center gap-1 text-[9px] font-black bg-amber-300 text-slate-950 px-1.5 py-0.5 rounded-full shrink-0 cursor-pointer"
                   title={`${pendingSyncCount} modification(s) en attente de synchronisation Supabase`}
                 >

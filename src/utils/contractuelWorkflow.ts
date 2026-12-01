@@ -16,8 +16,15 @@ import {
   ContractuelHistoriqueEntry,
   ContractuelOuvrier,
   ContractuelPointage,
+  Domaine,
+  RoulementDeductionMode,
+  Serre,
   StatutValidationContractuel,
 } from '../types';
+import {
+  computePerSerreDetailedBreakdown,
+  computeRoulementQuinzaineSummary,
+} from './contractuelRoulementEngine';
 
 export function roundAmount(value: number): number {
   const num = Number(value);
@@ -196,8 +203,21 @@ export function buildContractuellesWorkbook(params: {
   allOuvriers: ContractuelOuvrier[];
   date?: string;
   filterDesc?: string;
+  domaines?: Domaine[];
+  serres?: Serre[];
+  deductionMode?: RoulementDeductionMode;
+  includeUnvalidatedInSerreDetails?: boolean;
 }): { wb: XLSX.WorkBook; fileName: string; officialTotalDH: number; proposedTotalDH: number } {
-  const { pointages, allOuvriers, date, filterDesc } = params;
+  const {
+    pointages,
+    allOuvriers,
+    date,
+    filterDesc,
+    domaines = [],
+    serres = [],
+    deductionMode = 'DEDUCTION_BASE_QUINZAINE',
+    includeUnvalidatedInSerreDetails = false,
+  } = params;
   const dateFormatted = date || new Date().toISOString().slice(0, 10);
 
   const totalOuvriers = allOuvriers.length;
@@ -420,6 +440,101 @@ export function buildContractuellesWorkbook(params: {
     };
   });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(histoWorkerData), '5. Historique Ouvrier');
+
+  // FEUILLE 6 : DÉTAIL SERRES PAR TÂCHE (ROULEMENT, ÉBOURGEONNAGE, ETC.)
+  const serreDetails = computePerSerreDetailedBreakdown({
+    ouvriers: allOuvriers,
+    pointages,
+    domaines,
+    serres,
+    deductionMode,
+    includeUnvalidated: includeUnvalidatedInSerreDetails,
+  });
+
+  const serreTaskDetailRows: any[] = [];
+  serreDetails.forEach((s) => {
+    const titulaireNames = s.titulairesRoulement.map((t) => t.nom).join(', ') || '—';
+    s.tasks.forEach((t) => {
+      t.workerLines.forEach((l) => {
+        const roleLabel =
+          l.roleType === 'TITULAIRE_ROULEMENT'
+            ? 'Titulaire Roulement'
+            : l.roleType === 'REMPLACANT_ROULEMENT'
+            ? 'Remplaçant Roulement'
+            : 'Standard';
+        serreTaskDetailRows.push({
+          'Domaine': s.domaineCode,
+          'Serre': s.serreNom,
+          'Code Serre': s.serreCode,
+          'Titulaire(s) Fixe(s)': titulaireNames,
+          'Tâche': t.taskLabel,
+          'Ouvrier': l.nomComplet,
+          'Matricule': l.matricule,
+          'Rôle': roleLabel,
+          'Remplacement de': l.remplaceDeNom || '—',
+          'Jours': l.joursCount,
+          'Heures': l.heuresCount,
+          'Brut (DH)': l.montantBrut,
+          'Déduction Remplacement (DH)': l.deductionRemplacement,
+          'Coût Net Serre (DH)': l.montantNetSerre,
+          'Total Coût Serre (DH)': s.totalCoutSerre,
+        });
+      });
+    });
+  });
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      serreTaskDetailRows.length > 0
+        ? serreTaskDetailRows
+        : [{ 'Information': 'Aucune intervention contractuelle enregistrée par serre sur cette sélection.' }]
+    ),
+    '6. Détail Serres par Tâche'
+  );
+
+  // FEUILLE 7 : ROULEMENT QUINZAINE & CHARGES DE REMPLACEMENT
+  const roulementSummaries = computeRoulementQuinzaineSummary({
+    ouvriers: allOuvriers,
+    pointages,
+    domaines,
+    serres,
+    deductionMode,
+    includeUnvalidated: includeUnvalidatedInSerreDetails,
+  });
+
+  const roulementRows = roulementSummaries.map((r) => ({
+    'Matricule': r.ouvrier.matricule,
+    'Titulaire Roulement': r.ouvrier.nom_complet,
+    'Domaine': r.domaineCode,
+    'Serres Fixes': r.fixedSerres.map((s) => `${s.nom} (${s.code})`).join(', ') || '—',
+    'Tarif Jour (DH)': r.tarifJour,
+    'Forfait Quinzaine (DH)': r.forfaitQuinzaine ?? '—',
+    'Jours Présents': r.joursPresents,
+    'Jours Absents': r.joursAbsents,
+    'Jours Remplacés': r.joursAbsentsRemplaces,
+    'Brut Travaillé (DH)': r.montantBrutTravaille,
+    'Brut Base (DH)': r.montantBrutBase,
+    'Déduction Remplacements (DH)': r.totalChargeRemplacementDeduit,
+    'Net Titulaire (DH)': r.montantNetTitulaire,
+    'Payé aux Remplaçants (DH)': r.totalPayeAuxRemplacants,
+    'Détail Remplacements':
+      r.remplacements.length > 0
+        ? r.remplacements
+            .map((rep) => `${rep.date}: ${rep.remplacant_nom} (${rep.montant_paye} DH)`)
+            .join(' | ')
+        : '—',
+  }));
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      roulementRows.length > 0
+        ? roulementRows
+        : [{ 'Information': 'Aucun titulaire Roulement ou remplacement sur cette sélection.' }]
+    ),
+    '7. Roulement Quinzaine'
+  );
 
   const safeDate = dateFormatted.replace(/\s+/g, '_');
   const fileName = `contractuelles-lahcen-${safeDate}.xlsx`;

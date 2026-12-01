@@ -30,6 +30,12 @@ import { CaporalContractuelWorkspace } from './components/CaporalContractuel/Cap
 import { ExportPaiementView } from './components/ExportPaiementView';
 import { useUser } from './context/UserContext';
 import { syncBidirectionalAll } from './services/globalSyncService';
+import {
+  getSyncStatusSnapshot,
+  subscribeToSyncStatus,
+  SyncStatusSnapshot,
+} from './services/syncOutbox';
+import { SyncStatusModal } from './components/SyncStatusModal';
 import { HelpCircle, AlertTriangle, ShieldAlert, Database } from 'lucide-react';
 
 export default function App() {
@@ -114,14 +120,15 @@ export default function App() {
 
   const activeUser = user || currentUser;
 
+  const isExplicitAdminOrLecteur =
+    activeUser.role === 'admin' || activeUser.role === 'lecteur';
   const isCaporalContractuelNew =
     activeUser.role === 'caporal_contractuel' ||
-    activeUser.module_attribue === 'caporal_contractuel';
+    (!isExplicitAdminOrLecteur && activeUser.module_attribue === 'caporal_contractuel');
   const isCaporalContractuel =
     !isCaporalContractuelNew &&
     (activeUser.role === 'caporal_contractuelles' ||
-      activeUser.module_attribue === 'contractuelles' ||
-      activeUser.username === 'tariq');
+      (!isExplicitAdminOrLecteur && activeUser.module_attribue === 'contractuelles'));
   const isCaporal = activeUser.role === 'caporal' && !isCaporalContractuel && !isCaporalContractuelNew;
   const isAnyCaporal = isCaporal || isCaporalContractuel || isCaporalContractuelNew;
 
@@ -133,6 +140,8 @@ export default function App() {
   const [showHelpModal, setShowHelpModal] = useState<boolean>(false);
   const [showHeuresSuppModal, setShowHeuresSuppModal] = useState<boolean>(false);
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
+  const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
+  const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>(() => getSyncStatusSnapshot());
   const [adminRecolteSubMode, setAdminRecolteSubMode] = useState<'dashboard' | 'saisie'>('dashboard');
 
   // RÈGLE D'AUTORISATION STRICTE :
@@ -154,8 +163,30 @@ export default function App() {
     }
   }, [isCaporalContractuelNew, isCaporalContractuel, isCaporal, activeScreen]);
 
+  // Souscription réactive à l'état réel de la synchronisation et des files Outbox
+  useEffect(() => {
+    setSyncSnapshot(getSyncStatusSnapshot());
+    return subscribeToSyncStatus(() => {
+      setSyncSnapshot(getSyncStatusSnapshot());
+    });
+  }, []);
+
+  const handleManualSync = async (force = true) => {
+    if (!user || !currentCompany?.id) return;
+    try {
+      await syncBidirectionalAll({
+        companyId: currentCompany.id,
+        user: activeUser,
+        dateIso: selectedDate,
+        force,
+      });
+    } catch (err) {
+      console.warn('[App] Échec synchronisation manuelle:', err);
+    }
+  };
+
   // Synchronisation bidirectionnelle globale (session, reconnexion réseau, retour premier plan, intervalle)
-  // Respecte strictement le cloisonnement company_id et les permissions par rôle (Admin / Caporal / Contractuelles).
+  // Respecte strictement le cloisonnement company_id et les permissions par rôle (Admin / Caporal / Contractuelles / Lecteur).
   useEffect(() => {
     if (!user || !currentCompany?.id) return;
 
@@ -165,7 +196,9 @@ export default function App() {
         companyId: currentCompany.id,
         user: activeUser,
         dateIso: selectedDate,
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[App] Erreur synchronisation globale:', err);
+      });
     };
 
     const handleVisibility = () => {
@@ -230,11 +263,26 @@ export default function App() {
           onSwitchCompany={switchCompany}
           selectedDate={selectedDate}
           onSelectDate={setSelectedDate}
-          onOpenHeuresSupp={() => setShowHeuresSuppModal(true)}
-          heuresSuppCount={heuresSupplementaires.length}
+          onOpenHeuresSupp={!isAnyCaporal && !isReadOnly ? () => setShowHeuresSuppModal(true) : undefined}
+          heuresSuppCount={!isAnyCaporal && !isReadOnly ? heuresSupplementaires.length : 0}
           currentUser={activeUser}
           onOpenLoginModal={() => setShowLoginModal(true)}
+          pendingSyncCount={syncSnapshot.pendingCount}
+          failedSyncCount={syncSnapshot.failedCount}
+          syncStatus={syncSnapshot.summaryStatus}
+          lastSyncAt={syncSnapshot.lastSuccessfulSyncAt}
+          isSyncing={syncSnapshot.isSyncing}
+          onForceSync={handleManualSync}
+          onOpenSyncPanel={() => setShowSyncModal(true)}
         />
+
+        {/* Bandeau permanent MODE LECTURE SEULE pour le rôle lecteur */}
+        {isReadOnly && (
+          <div className="bg-sky-700 text-white px-3 py-2 text-center text-xs font-black tracking-wide flex items-center justify-center gap-1.5 shadow-sm border-b border-sky-800">
+            <span className="w-2 h-2 rounded-full bg-sky-300 animate-ping"></span>
+            <span>MODE LECTURE SEULE — Consultation générale de l'entreprise</span>
+          </div>
+        )}
 
         {/* Barre de statistiques : visible uniquement pour l'administrateur */}
         {!isAnyCaporal && <StatsBar stats={stats} />}
@@ -447,12 +495,13 @@ export default function App() {
                 onUpdateTask={updateTask}
                 onRemovePointage={removePointage}
                 selectedDate={selectedDate}
-                onOpenHeuresSupp={!isCaporal ? () => setShowHeuresSuppModal(true) : undefined}
-                heuresSuppCount={!isCaporal ? heuresSupplementaires.length : 0}
+                onOpenHeuresSupp={!isCaporal && !isReadOnly ? () => setShowHeuresSuppModal(true) : undefined}
+                heuresSuppCount={!isCaporal && !isReadOnly ? heuresSupplementaires.length : 0}
                 gazoilStatus={gazoilStatus}
                 onNavigateGazoil={() => setActiveScreen('gazoil')}
                 onNavigateGestion={() => setActiveScreen('gestion')}
                 pointageFinancier={pointageFinancier}
+                isReadOnly={isReadOnly}
               />
             )
           )}
@@ -479,6 +528,7 @@ export default function App() {
                 onRemoveWorkerFromTask={removeWorkerFromTask}
                 onNavigateToPointage={() => setActiveScreen('pointage')}
                 selectedDate={selectedDate}
+                isReadOnly={isReadOnly}
               />
             )
           )}
@@ -502,6 +552,7 @@ export default function App() {
                 onPointWorker={pointWorker}
                 onUpdateTask={updateTask}
                 selectedDate={selectedDate}
+                isReadOnly={isReadOnly}
               />
             )
           )}
@@ -587,6 +638,7 @@ export default function App() {
                 serres={serres}
                 selectedDate={selectedDate}
                 onSelectDate={setSelectedDate}
+                isReadOnly={isReadOnly}
               />
             )
           )}
@@ -634,6 +686,7 @@ export default function App() {
                 onLancerCommande={lancerCommandeGazoil}
                 onCloturerCommande={cloturerCommandeGazoil}
                 onOpenGestion={() => setActiveScreen('gestion')}
+                isReadOnly={isReadOnly}
               />
             )
           )}
@@ -712,7 +765,7 @@ export default function App() {
         )}
 
         {/* Modale Pointage des Heures Supplémentaires */}
-        {!isAnyCaporal && (
+        {!isAnyCaporal && !isReadOnly && (
           <HeuresSupplementairesModal
             isOpen={showHeuresSuppModal}
             onClose={() => setShowHeuresSuppModal(false)}
@@ -730,6 +783,17 @@ export default function App() {
             selectedDate={selectedDate}
           />
         )}
+
+        {/* Panneau de contrôle & état réel de la synchronisation */}
+        <SyncStatusModal
+          isOpen={showSyncModal}
+          onClose={() => setShowSyncModal(false)}
+          syncSnapshot={syncSnapshot}
+          companyId={currentCompany.id}
+          currentUser={activeUser}
+          isReadOnly={isReadOnly}
+          onForceSync={handleManualSync}
+        />
 
         {/* Modale d'aide "Comment tester" */}
         <HelpModal

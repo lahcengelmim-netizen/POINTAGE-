@@ -104,6 +104,7 @@ interface PointageMatinProps {
   onNavigateGazoil?: () => void;
   onNavigateGestion?: () => void;
   pointageFinancier?: CalculFinancierPointageResult;
+  isReadOnly?: boolean;
 }
 
 export const PointageMatin: React.FC<PointageMatinProps> = ({
@@ -129,6 +130,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
   onNavigateGazoil,
   onNavigateGestion,
   pointageFinancier,
+  isReadOnly = false,
 }) => {
   const [inputNumber, setInputNumber] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -181,6 +183,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
 
   // Traiter la validation d'un numéro d'ouvrier (POINTAGE DU MATIN IMMÉDIAT)
   const handleValidateNumber = (numeroStr?: string) => {
+    if (isReadOnly) return;
     clearMessages();
     const targetStr = (numeroStr !== undefined ? numeroStr : inputNumber).trim();
     if (!targetStr) {
@@ -323,7 +326,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
 
   // Ouvrir la modale pour ajouter une tâche à un ouvrier déjà pointé (sans serre)
   const handleOpenAddTaskForWorker = (detail: PointageDetailsItem) => {
-    if (!detail.ouvrier) return;
+    if (isReadOnly || !detail.ouvrier) return;
     setPendingOuvrier(detail.ouvrier);
     setPendingPointageId(detail.pointage.id);
     setEditCurrentTacheId(null);
@@ -335,7 +338,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
 
   // Ouvrir la modale pour modifier la tâche d'une affectation
   const handleEditAffectation = (detail: PointageDetailsItem, aff: AffectationTache) => {
-    if (!detail.ouvrier) return;
+    if (isReadOnly || !detail.ouvrier) return;
     setPendingOuvrier(detail.ouvrier);
     setPendingPointageId(detail.pointage.id);
     setEditCurrentTacheId(aff.tache_id);
@@ -367,7 +370,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
   return (
     <div className="space-y-3 pb-24">
       {/* RAPPEL DISCRET SAUVEGARDE (> 7 JOURS) */}
-      {isBackupOverdue && (
+      {!isReadOnly && isBackupOverdue && (
         <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-2.5 px-3 flex items-center justify-between text-xs shadow-xs">
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
@@ -493,8 +496,8 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
         </button>
       )}
 
-      {/* BOUTON HEURES SUPPLÉMENTAIRES (ACCESSIBLE TOUT AU LONG DE LA JOURNÉE) */}
-      {onOpenHeuresSupp && (
+      {/* BOUTON HEURES SUPPLÉMENTAIRES (ACCESSIBLE TOUT AU LONG DE LA JOURNÉE — MASQUÉ EN LECTURE SEULE) */}
+      {onOpenHeuresSupp && !isReadOnly && (
         <button
           type="button"
           onClick={onOpenHeuresSupp}
@@ -529,7 +532,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
       )}
 
       {/* SÉLECTEUR DE DOMAINE DU JOUR (D1 à D5, pré-sélectionné sur D2) */}
-      {domaines.length > 0 && (
+      {!isReadOnly && domaines.length > 0 && (
         <div className="bg-white rounded-2xl shadow-xs border border-slate-200 p-3">
           <div className="flex items-center justify-between mb-2 px-0.5 text-xs font-black">
             <span className="text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
@@ -563,7 +566,8 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
         </div>
       )}
 
-      {/* SECTION SAISIE DU NUMÉRO */}
+      {/* SECTION SAISIE DU NUMÉRO (MASQUÉE EN MODE LECTURE SEULE) */}
+      {!isReadOnly && (
       <div className="bg-white rounded-2xl shadow-xs border border-slate-200 p-3 sm:p-4">
         <div className="flex items-center justify-between mb-2">
           <label className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
@@ -755,6 +759,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* ALERTES ET NOTIFICATIONS */}
 
@@ -854,7 +859,7 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
         {activeTab === 'restants' && (
           <div className="p-3">
             <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-2">
-              <span>Toucher un ouvrier pour le pointer directement :</span>
+              <span>{isReadOnly ? 'Ouvriers non encore pointés ce jour :' : 'Toucher un ouvrier pour le pointer directement :'}</span>
               <span className="font-mono">{ouvriersRestants.length} restant(s)</span>
             </div>
 
@@ -872,8 +877,11 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
                   <button
                     key={ouvrier.id}
                     type="button"
-                    onClick={() => handleDirectSelectWorker(ouvrier)}
-                    className="w-full p-2.5 bg-slate-50 hover:bg-emerald-50 active:bg-emerald-100 border border-slate-200 hover:border-emerald-400 rounded-xl flex items-center justify-between transition text-left group"
+                    disabled={isReadOnly}
+                    onClick={() => !isReadOnly && handleDirectSelectWorker(ouvrier)}
+                    className={`w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between transition text-left group ${
+                      isReadOnly ? 'cursor-default' : 'hover:bg-emerald-50 active:bg-emerald-100 hover:border-emerald-400'
+                    }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="w-8 h-8 rounded-lg bg-slate-800 group-hover:bg-emerald-700 text-white font-black text-sm flex items-center justify-center shrink-0 shadow-2xs transition">
@@ -883,13 +891,15 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
                         <div className="font-bold text-xs text-slate-800 group-hover:text-emerald-950 truncate">
                           {ouvrier.nom}
                         </div>
-                        <div className="text-[10px] text-slate-400">À pointer</div>
+                        <div className="text-[10px] text-slate-400">Non pointé</div>
                       </div>
                     </div>
 
-                    <div className="shrink-0 text-emerald-600 font-bold text-xs bg-white group-hover:bg-emerald-600 group-hover:text-white px-2 py-1 rounded-lg border border-slate-200 group-hover:border-emerald-600 transition">
-                      Pointer
-                    </div>
+                    {!isReadOnly && (
+                      <div className="shrink-0 text-emerald-600 font-bold text-xs bg-white group-hover:bg-emerald-600 group-hover:text-white px-2 py-1 rounded-lg border border-slate-200 group-hover:border-emerald-600 transition">
+                        Pointer
+                      </div>
+                    )}
                   </button>
                 ))}
               </div>
@@ -998,30 +1008,32 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
                           </div>
                         </div>
 
-                        {/* Actions : Ajouter tâche ou Supprimer pointage */}
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenAddTaskForWorker(item)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-black text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition cursor-pointer"
-                            title="Ajouter une tâche"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>Tâche</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (window.confirm(`Annuler le pointage de l'ouvrier #${item.pointage.numero_ouvrier} ?`)) {
-                                onRemovePointage(item.pointage.id);
-                              }
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
-                            title="Annuler ce pointage"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
+                        {/* Actions : Ajouter tâche ou Supprimer pointage (masquées en lecture seule) */}
+                        {!isReadOnly && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAddTaskForWorker(item)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-black text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition cursor-pointer"
+                              title="Ajouter une tâche"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Tâche</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (window.confirm(`Annuler le pointage de l'ouvrier #${item.pointage.numero_ouvrier} ?`)) {
+                                  onRemovePointage(item.pointage.id);
+                                }
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                              title="Annuler ce pointage"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       {/* Liste des tâches et serres associées à cet ouvrier */}
@@ -1053,15 +1065,17 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
                                     {domLabel}
                                   </span>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleEditAffectation(item, affectation)}
-                                  className="text-slate-400 hover:text-emerald-700 p-0.5 cursor-pointer"
-                                  title="Modifier cette tâche"
-                                >
-                                  <Edit2 className="w-2.5 h-2.5" />
-                                </button>
-                                {onRemoveAffectation && (
+                                {!isReadOnly && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditAffectation(item, affectation)}
+                                    className="text-slate-400 hover:text-emerald-700 p-0.5 cursor-pointer"
+                                    title="Modifier cette tâche"
+                                  >
+                                    <Edit2 className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                                {!isReadOnly && onRemoveAffectation && (
                                   <button
                                     type="button"
                                     onClick={() => onRemoveAffectation(affectation.id)}
@@ -1097,27 +1111,29 @@ export const PointageMatin: React.FC<PointageMatinProps> = ({
       </div>
 
       {/* MODALE D'AFFECTATION DE TÂCHE (SANS SERRE) */}
-      <TaskModal
-        isOpen={taskModalOpen}
-        ouvrier={pendingOuvrier}
-        taches={taches}
-        domaines={domaines}
-        existingAffectations={
-          pendingOuvrier
-            ? pointesDetails.find((d) => d.ouvrier?.id === pendingOuvrier.id)?.affectations || []
-            : []
-        }
-        currentTacheId={editCurrentTacheId}
-        currentDomaineId={editCurrentDomaineId || selectedSessionDomaineId}
-        defaultDomaineId={defaultDomaineId}
-        onSelectTask={handleSelectTask}
-        onRemoveAffectation={onRemoveAffectation}
-        onCancelPointage={!isEditMode ? handleCancelPendingPointage : undefined}
-        onClose={handleCloseTaskModal}
-        isEditMode={isEditMode}
-        editingAffectationId={editingAffectationId}
-        allowMultiTask={Boolean(onAssignWorkerToTask)}
-      />
+      {!isReadOnly && (
+        <TaskModal
+          isOpen={taskModalOpen}
+          ouvrier={pendingOuvrier}
+          taches={taches}
+          domaines={domaines}
+          existingAffectations={
+            pendingOuvrier
+              ? pointesDetails.find((d) => d.ouvrier?.id === pendingOuvrier.id)?.affectations || []
+              : []
+          }
+          currentTacheId={editCurrentTacheId}
+          currentDomaineId={editCurrentDomaineId || selectedSessionDomaineId}
+          defaultDomaineId={defaultDomaineId}
+          onSelectTask={handleSelectTask}
+          onRemoveAffectation={onRemoveAffectation}
+          onCancelPointage={!isEditMode ? handleCancelPendingPointage : undefined}
+          onClose={handleCloseTaskModal}
+          isEditMode={isEditMode}
+          editingAffectationId={editingAffectationId}
+          allowMultiTask={Boolean(onAssignWorkerToTask)}
+        />
+      )}
     </div>
   );
 };

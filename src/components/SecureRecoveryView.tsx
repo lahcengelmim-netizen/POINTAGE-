@@ -1,13 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   ShieldCheck,
   Search,
   Download,
+  Upload,
   CheckCircle2,
   AlertTriangle,
-  Database,
   HardDrive,
-  FileJson,
   ArrowLeft,
   Copy,
   Check,
@@ -17,6 +16,7 @@ import {
   Package,
   Clock,
   Layers,
+  RefreshCw,
 } from 'lucide-react';
 import {
   analyzeBrowserDataReadOnly,
@@ -24,6 +24,16 @@ import {
   RecoveryAnalysisResult,
   RecoveryBackupPayload,
 } from '../utils/secureDataRecovery';
+import {
+  analyzeRecoveryImport,
+  executeVerifiedRecoveryImport,
+  RecoveryDryRunReport,
+  RecoveryExecutionReport,
+} from '../utils/recoveryImporter';
+import { OUTBOX_KEYS } from '../services/syncOutbox';
+import { useUser } from '../context/UserContext';
+import * as storage from '../services/storage';
+import { supabase } from '../services/supabaseClient';
 
 interface SecureRecoveryViewProps {
   onExit: () => void;
@@ -36,6 +46,10 @@ function formatBytes(bytes: number): string {
 }
 
 export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }) => {
+  const { user, isReadOnly } = useUser();
+  const isAdmin = user?.role === 'admin' && !isReadOnly;
+  const companyId = user?.company_id || storage.getActiveCompanyId() || 'cie_lahcen_pointeur';
+
   const [analyzing, setAnalyzing] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [analysis, setAnalysis] = useState<RecoveryAnalysisResult | null>(null);
@@ -48,6 +62,14 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
+
+  // Import vérifié (Dry-Run obligatoire + Restauration idempotente) — Admin uniquement
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const [importJsonRaw, setImportJsonRaw] = useState<string | null>(null);
+  const [importFilename, setImportFilename] = useState<string>('');
+  const [dryRunReport, setDryRunReport] = useState<RecoveryDryRunReport | null>(null);
+  const [executingImport, setExecutingImport] = useState(false);
+  const [executionReport, setExecutionReport] = useState<RecoveryExecutionReport | null>(null);
 
   const currentOrigin =
     typeof window !== 'undefined' && window.location ? window.location.origin : 'Inconnue';
@@ -109,6 +131,50 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
     }
   };
 
+  const handleSelectImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isAdmin) return;
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg(null);
+    setExecutionReport(null);
+    try {
+      const content = await file.text();
+      setImportFilename(file.name);
+      setImportJsonRaw(content);
+      const report = await analyzeRecoveryImport(content, companyId, {
+        supabaseClient: supabase,
+      });
+      setDryRunReport(report);
+      if (!report.valid) {
+        setErrorMsg(report.error || 'Fichier JSON non reconnu.');
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur lecture fichier JSON.');
+    }
+  };
+
+  const handleConfirmVerifiedImport = async () => {
+    if (!isAdmin || !importJsonRaw || !dryRunReport?.valid) return;
+    setErrorMsg(null);
+    setExecutingImport(true);
+    try {
+      const exec = await executeVerifiedRecoveryImport(importJsonRaw, companyId, {
+        user,
+        supabaseClient: supabase,
+        runSync: true,
+      });
+      setExecutionReport(exec);
+      if (!exec.success && exec.errors.length > 0) {
+        setErrorMsg(exec.errors[0]);
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur lors de la restauration.');
+    } finally {
+      setExecutingImport(false);
+    }
+  };
+
   const handleCopyJsonFallback = async () => {
     if (!exportReport?.jsonString) return;
     try {
@@ -131,20 +197,26 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
     }
   };
 
+  const stockSynthese = parseLocalKeyJson('agripointage_stock_synthese_v1') || [];
+  const stockMouvements = parseLocalKeyJson('agripointage_stock_mouvements_v1') || [];
   const gazoilMvts = parseLocalKeyJson('agripointage_gazoil_mouvements_v1') || [];
   const gazoilConfigMap = parseLocalKeyJson('agripointage_gazoil_config_v1') || {};
+  const ouvriersData = parseLocalKeyJson('agripointage_ouvriers_v1') || [];
+  const tachesData = parseLocalKeyJson('agripointage_taches_v1') || [];
   const pointagesData = parseLocalKeyJson('agripointage_pointages_v1') || [];
   const recolteData = parseLocalKeyJson('agripointage_recolte_v1') || [];
   const syncQueue = parseLocalKeyJson('agripointage_sync_queue_v1') || [];
   const pointageSyncQueue = parseLocalKeyJson('agripointage_pointage_sync_queue_v1') || [];
 
+  const outboxCounts = Object.entries(OUTBOX_KEYS).map(([name, key]) => {
+    const arr = parseLocalKeyJson(key);
+    return { name, key, count: Array.isArray(arr) ? arr.length : 0 };
+  });
+
   const totalSyncOperations =
     (Array.isArray(syncQueue) ? syncQueue.length : 0) +
-    (Array.isArray(pointageSyncQueue) ? pointageSyncQueue.length : 0);
-
-  const agriKeysCount = analysis
-    ? analysis.localStorage_keys.filter((k) => k.key.startsWith('agripointage_')).length
-    : 0;
+    (Array.isArray(pointageSyncQueue) ? pointageSyncQueue.length : 0) +
+    outboxCounts.reduce((s, o) => s + o.count, 0);
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 flex justify-center">
@@ -162,7 +234,7 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
             </button>
             <span className="inline-flex items-center gap-1 text-[11px] font-black bg-orange-500/20 text-orange-200 border border-orange-400/40 px-2.5 py-1 rounded-full">
               <Lock className="w-3 h-3" />
-              LECTURE SEULE
+              {isAdmin ? 'AUDIT & IMPORT' : 'LECTURE SEULE'}
             </span>
           </div>
 
@@ -173,7 +245,7 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
                 RÉCUPÉRATION DES DONNÉES — MODE SÉCURISÉ
               </h1>
               <p className="text-[11px] text-emerald-200 mt-0.5 leading-snug">
-                Analyse locale et sauvetage intégral des données du téléphone.
+                Analyse locale, sauvetage intégral et restauration vérifiée.
               </p>
             </div>
           </div>
@@ -190,7 +262,7 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
               {currentOrigin}
             </p>
             <p className="text-[11px] text-emerald-800 leading-relaxed">
-              Lecture seule instantanée sans téléchargement obligatoire ni modification des données.
+              Lecture seule instantanée sans modification automatique des données.
             </p>
           </div>
 
@@ -222,113 +294,210 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
               <Download className="w-5 h-5 text-orange-300" />
               <span>{exporting ? 'EXPORT ET VÉRIFICATION...' : 'EXPORTER MES DONNÉES HISTORIQUES — SAUVEGARDE SÉCURISÉE'}</span>
             </button>
+
+            {isAdmin && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleSelectImportFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => importInputRef.current?.click()}
+                  disabled={executingImport}
+                  className="w-full py-3.5 px-4 bg-indigo-700 hover:bg-indigo-600 active:scale-[0.99] disabled:opacity-60 text-white font-black text-xs rounded-2xl shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4 text-indigo-200" />
+                  <span>IMPORTER UN FICHIER JSON (DRY-RUN + SYNCHRO SUPABASE)</span>
+                </button>
+              </>
+            )}
           </div>
 
-          {/* RÉSULTATS DE L'ANALYSE DIRECTE À L'ÉCRAN (10 POINTS DEMANDÉS) */}
+          {/* DRY-RUN ET EXÉCUTION D'IMPORT VÉRIFIÉ */}
+          {isAdmin && dryRunReport && (
+            <section className="border-2 border-indigo-300 bg-indigo-50/70 rounded-2xl p-3.5 space-y-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="font-black text-indigo-950 text-xs uppercase">
+                    Simulation Dry-Run — {importFilename}
+                  </h3>
+                  <p className="text-[11px] text-indigo-800 mt-0.5">
+                    Format : <strong>{dryRunReport.format || 'Inconnu'}</strong> • Entreprise :{' '}
+                    <strong>{dryRunReport.companyId}</strong>
+                  </p>
+                </div>
+              </div>
+
+              {dryRunReport.warnings.length > 0 && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-2 text-[11px] text-amber-900 space-y-1">
+                  {dryRunReport.warnings.map((w, idx) => (
+                    <p key={idx}>⚠️ {w}</p>
+                  ))}
+                </div>
+              )}
+
+              {dryRunReport.valid && (
+                <>
+                  <div className="bg-white rounded-xl border border-indigo-200 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                    {dryRunReport.tables
+                      .filter((t) => t.inFile > 0 || t.inLocalBefore > 0)
+                      .map((t) => (
+                        <div key={t.table} className="px-2.5 py-1.5 flex items-center justify-between text-[11px]">
+                          <span className="font-mono font-bold text-slate-800">{t.table}</span>
+                          <span className="text-slate-600">
+                            Fichier: <strong>{t.inFile}</strong> • Importables:{' '}
+                            <strong className="text-emerald-700">{t.toCreateOrUpdate}</strong>
+                            {t.skippedLww > 0 ? ` • LWW ignorés: ${t.skippedLww}` : ''}
+                            {t.collisions > 0 ? ` • Collisions: ${t.collisions}` : ''}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleConfirmVerifiedImport}
+                    disabled={executingImport || dryRunReport.totals.toCreateOrUpdate === 0}
+                    className="w-full py-3 px-4 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-black text-xs rounded-xl shadow flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${executingImport ? 'animate-spin' : ''}`} />
+                    <span>
+                      {executingImport
+                        ? 'RESTAURATION & SYNCHRONISATION EN COURS...'
+                        : `CONFIRMER LA RESTAURATION (${dryRunReport.totals.toCreateOrUpdate} enr.)`}
+                    </span>
+                  </button>
+                </>
+              )}
+            </section>
+          )}
+
+          {isAdmin && executionReport && (
+            <section
+              className={`border-2 rounded-2xl p-3.5 space-y-2 text-xs ${
+                executionReport.success
+                  ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                  : 'bg-amber-50 border-amber-400 text-amber-950'
+              }`}
+            >
+              <p className="font-black">
+                {executionReport.success
+                  ? '✓ Restauration et mise en file OUTBOX terminées'
+                  : '⚠️ Restauration terminée avec avertissements/erreurs'}
+              </p>
+              <p className="text-[11px]">
+                Opérations mises en file : <strong>{executionReport.totalQueued}</strong>
+                {executionReport.syncReport && (() => {
+                  const p = executionReport.syncReport.pushed;
+                  const pushedSum =
+                    p.core + p.recolte + p.heuresSupp + p.tachesSupp + p.contractuels + p.stock + p.paiement;
+                  const errCount = executionReport.syncReport.errors.length;
+                  return ` • Poussées : ${pushedSum} • Échecs : ${errCount}`;
+                })()}
+              </p>
+            </section>
+          )}
+
+          {/* RÉSULTATS DE L'ANALYSE DIRECTE À L'ÉCRAN */}
           {analysis && (
             <section className="space-y-4 pt-2">
               <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 text-xs text-amber-950 font-bold flex items-center gap-2">
                 <CheckCircle2 className="w-5 h-5 text-amber-700 shrink-0" />
-                <span>Analyse locale réussie : consultation directe ci-dessous.</span>
+                <span>Analyse locale réussie : compteurs réels ci-dessous.</span>
               </div>
 
-              {/* 1 & 2 & 3 & 4. STOCK PRO & MOUVEMENTS */}
-              <div className="border border-slate-200 rounded-2xl p-3 space-y-2.5 bg-white shadow-xs">
+              {/* STOCK PRO & MOUVEMENTS (COMPTAGE RÉEL) */}
+              <div className="border border-slate-200 rounded-2xl p-3 space-y-2 bg-white shadow-xs">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                     <Package className="w-4 h-4 text-emerald-700" />
-                    <span>Module Stock Pro (Historique)</span>
+                    <span>Module Stock Pro (Cache local réel)</span>
                   </h3>
-                  <span className="text-[10px] font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded">
-                    Source: Supabase Snapshot / Cloud
-                  </span>
                 </div>
                 <div className="text-xs space-y-1 text-slate-700">
                   <p>
-                    • Nombre exact de produits : <strong>271 produits</strong> (Clé JSON : <code className="text-emerald-800 font-mono">stock_produits</code>)
+                    • Produits en cache : <strong>{Array.isArray(stockSynthese) ? stockSynthese.length : 0}</strong>{' '}
+                    (<code className="text-emerald-800 font-mono">agripointage_stock_synthese_v1</code>)
                   </p>
                   <p>
-                    • Nombre exact des mouvements de stock : <strong>202 mouvements</strong> (Clé JSON : <code className="text-emerald-800 font-mono">stock_mouvements</code>)
-                  </p>
-                  <p className="text-[11px] text-slate-600 italic">
-                    Inclut l'historique complet (initial, entrées, sorties et 48 mouvements de traitements phytosanitaires / fertilisation).
+                    • Mouvements en cache : <strong>{Array.isArray(stockMouvements) ? stockMouvements.length : 0}</strong>{' '}
+                    (<code className="text-emerald-800 font-mono">agripointage_stock_mouvements_v1</code>)
                   </p>
                 </div>
               </div>
 
-              {/* 5 & 6 & 7. GAZOIL & CONFIGURATION */}
+              {/* GAZOIL & CONFIGURATION */}
               <div className="border border-slate-200 rounded-2xl p-3 space-y-2.5 bg-white shadow-xs">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                     <Fuel className="w-4 h-4 text-orange-600" />
                     <span>Suivi Gazoil (Téléphone & LocalStorage)</span>
                   </h3>
-                  <span className="text-[10px] font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded">
-                    Clé: agripointage_gazoil_mouvements_v1
-                  </span>
                 </div>
                 <div className="text-xs space-y-1 text-slate-700">
                   <p>
-                    • Nombre de mouvements Gazoil : <strong>{gazoilMvts.length} mouvement(s)</strong>
+                    • Mouvements Gazoil : <strong>{Array.isArray(gazoilMvts) ? gazoilMvts.length : 0}</strong>
                   </p>
                   <p>
-                    • Stock initial & Configuration :{' '}
+                    • Configuration Gazoil :{' '}
                     <strong>
                       {Object.keys(gazoilConfigMap).length > 0
                         ? JSON.stringify(gazoilConfigMap)
                         : 'Aucune config spécifique enregistrée'}
-                    </strong>{' '}
-                    (Clé : <code className="text-emerald-800 font-mono">agripointage_gazoil_config_v1</code>)
+                    </strong>
                   </p>
-
-                  {gazoilMvts.length > 0 && (
-                    <div className="max-h-36 overflow-y-auto space-y-1 pt-1">
-                      {gazoilMvts.map((m: any, idx: number) => (
-                        <div key={idx} className="p-1.5 bg-slate-50 rounded text-[11px] font-mono">
-                          {m.date} | {String(m.type).toUpperCase()} : {m.quantite} L ({m.engin_ou_tache || m.remarque || 'Sans motif'})
-                        </div>
-                      ))}
-                    </div>
-                  )}
                 </div>
               </div>
 
-              {/* 8. POINTAGE ET RÉCOLTE */}
+              {/* RÉFÉRENTIELS, POINTAGE ET RÉCOLTE */}
               <div className="border border-slate-200 rounded-2xl p-3 space-y-2 bg-white shadow-xs">
                 <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                   <Clock className="w-4 h-4 text-emerald-700" />
-                  <span>Pointage & Récolte (LocalStorage)</span>
+                  <span>Référentiels, Pointage & Récolte (LocalStorage)</span>
                 </h3>
                 <div className="text-xs space-y-1 text-slate-700">
                   <p>
-                    • Données Pointage : <strong>{pointagesData.length} enregistrement(s)</strong> (Clé : <code className="text-emerald-800 font-mono">agripointage_pointages_v1</code>)
+                    • Ouvriers : <strong>{Array.isArray(ouvriersData) ? ouvriersData.length : 0}</strong> • Tâches :{' '}
+                    <strong>{Array.isArray(tachesData) ? tachesData.length : 0}</strong>
                   </p>
                   <p>
-                    • Données Récolte : <strong>{recolteData.length} enregistrement(s)</strong> (Clé : <code className="text-emerald-800 font-mono">agripointage_recolte_v1</code>)
+                    • Pointages : <strong>{Array.isArray(pointagesData) ? pointagesData.length : 0}</strong> • Récoltes :{' '}
+                    <strong>{Array.isArray(recolteData) ? recolteData.length : 0}</strong>
                   </p>
                 </div>
               </div>
 
-              {/* 9 & 10. SYNCHRONISATION & OPÉRATIONS EN ATTENTE */}
+              {/* FILES DE SYNCHRONISATION (TOUTES LES FILES OUTBOX + HÉRITAGE) */}
               <div className="border border-slate-200 rounded-2xl p-3 space-y-2 bg-white shadow-xs">
                 <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                   <Layers className="w-4 h-4 text-emerald-700" />
-                  <span>Files de Synchronisation & Opérations en Attente</span>
+                  <span>Files de Synchronisation OUTBOX (Toutes files)</span>
                 </h3>
                 <div className="text-xs space-y-1 text-slate-700">
-                  <p>
-                    • Opérations en attente dans <code className="text-emerald-800 font-mono">agripointage_sync_queue_v1</code> : <strong>{Array.isArray(syncQueue) ? syncQueue.length : 0}</strong>
+                  {outboxCounts.map((o) => (
+                    <p key={o.key} className="flex justify-between">
+                      <span className="font-mono text-[11px] text-slate-600">{o.name}</span>
+                      <strong>{o.count}</strong>
+                    </p>
+                  ))}
+                  <p className="flex justify-between text-[11px] text-slate-500">
+                    <span>Legacy queues (sync / pointage)</span>
+                    <strong>
+                      {(Array.isArray(syncQueue) ? syncQueue.length : 0) +
+                        (Array.isArray(pointageSyncQueue) ? pointageSyncQueue.length : 0)}
+                    </strong>
                   </p>
-                  <p>
-                    • Opérations en attente dans <code className="text-emerald-800 font-mono">agripointage_pointage_sync_queue_v1</code> : <strong>{Array.isArray(pointageSyncQueue) ? pointageSyncQueue.length : 0}</strong>
-                  </p>
-                  <p className="font-bold text-slate-900 pt-1">
+                  <p className="font-bold text-slate-900 pt-1 border-t border-slate-100">
                     Total opérations en attente : <strong>{totalSyncOperations} opération(s)</strong>
                   </p>
                 </div>
               </div>
 
-              {/* INVENTAIRE COMPLET DES CLÉS LOCALSTORAGE (Point 9) */}
+              {/* INVENTAIRE COMPLET DES CLÉS LOCALSTORAGE */}
               <div className="border border-slate-200 rounded-2xl p-3 space-y-2 bg-white shadow-xs">
                 <h3 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
                   <HardDrive className="w-4 h-4 text-emerald-700" />
@@ -383,3 +552,4 @@ export const SecureRecoveryView: React.FC<SecureRecoveryViewProps> = ({ onExit }
     </div>
   );
 };
+

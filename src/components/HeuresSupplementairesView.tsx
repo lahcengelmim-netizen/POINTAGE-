@@ -47,6 +47,8 @@ export const HeuresSupplementairesView: React.FC<HeuresSupplementairesViewProps>
     );
   }
 
+  const isReadOnly = currentUser?.role === 'lecteur';
+
   return (
     <SupplementairesAdminModule
       currentUser={currentUser}
@@ -56,7 +58,8 @@ export const HeuresSupplementairesView: React.FC<HeuresSupplementairesViewProps>
       serres={serres}
       selectedDate={selectedDate}
       onSelectDate={onSelectDate}
-      initialTab="heures"
+      initialTab={isReadOnly ? 'recap' : 'heures'}
+      isReadOnly={isReadOnly}
     />
   );
 };

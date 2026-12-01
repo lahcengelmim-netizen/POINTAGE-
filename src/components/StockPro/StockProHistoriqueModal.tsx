@@ -10,6 +10,7 @@ interface StockProHistoriqueModalProps {
   produits: StockProduitSynthese[];
   initialProduitId?: string | null;
   onCorrectionSuccess: () => void;
+  isReadOnly?: boolean;
 }
 
 export const StockProHistoriqueModal: React.FC<StockProHistoriqueModalProps> = ({
@@ -19,6 +20,7 @@ export const StockProHistoriqueModal: React.FC<StockProHistoriqueModalProps> = (
   produits,
   initialProduitId,
   onCorrectionSuccess,
+  isReadOnly = false,
 }) => {
   const [filterType, setFilterType] = useState<string>('ALL');
   const [filterProduitId, setFilterProduitId] = useState<string>(() => initialProduitId || 'ALL');
@@ -80,6 +82,7 @@ export const StockProHistoriqueModal: React.FC<StockProHistoriqueModalProps> = (
 
   const handleExecuteCorrection = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     setCorrError(null);
     setCorrSuccess(null);
 
@@ -149,14 +152,16 @@ export const StockProHistoriqueModal: React.FC<StockProHistoriqueModalProps> = (
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowCorrectionForm(!showCorrectionForm)}
-              className="bg-purple-700 hover:bg-purple-800 text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition flex items-center gap-1 shadow-xs"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>{showCorrectionForm ? 'Masquer correction' : 'Ajuster / Corriger'}</span>
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() => setShowCorrectionForm(!showCorrectionForm)}
+                className="bg-purple-700 hover:bg-purple-800 text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition flex items-center gap-1 shadow-xs"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{showCorrectionForm ? 'Masquer correction' : 'Ajuster / Corriger'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -168,7 +173,7 @@ export const StockProHistoriqueModal: React.FC<StockProHistoriqueModalProps> = (
         </div>
 
         {/* Panneau de correction traçable si ouvert */}
-        {showCorrectionForm && (
+        {showCorrectionForm && !isReadOnly && (
           <div className="bg-purple-50/70 border-b border-purple-200 p-3.5 text-xs space-y-2.5 shrink-0 animate-in slide-in-from-top-2">
             <div className="flex items-center justify-between">
               <h4 className="font-black text-purple-950 flex items-center gap-1.5">

@@ -43,6 +43,7 @@ import {
   Lock,
   ChevronDown,
   ChevronUp,
+  Repeat,
 } from 'lucide-react';
 import {
   ContractuelOuvrier,
@@ -67,6 +68,14 @@ import {
 import { subscribeContractuelsRealtime } from '../../services/supabaseSync';
 import { getSerresForDomaine } from '../../services/storage';
 import { formatTacheLabel } from '../../utils/tacheUtils';
+import {
+  hydrateContractuelOuvrier,
+  hydrateContractuelPointage,
+} from '../../utils/contractuelMeta';
+import {
+  getWorkerFixedSerres,
+  isWorkerFixedRoulement,
+} from '../../utils/contractuelRoulementEngine';
 import {
   computeWorkDurationHours,
   formatDurationLabel,
@@ -98,6 +107,10 @@ interface WorkerDraft {
   heureFin: string;
   montantPropose: string;
   motifModification: string;
+  estRemplacementRoulement: boolean;
+  remplacementDeOuvrierId: string;
+  remplacementSerresIds: string[];
+  remplacementChargeDh: string;
 }
 
 function getValidationBadgeClasses(statut: StatutValidationContractuel): string {
@@ -249,10 +262,10 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
       ]);
 
       if (ouvriersRes.success && Array.isArray(ouvriersRes.ouvriers)) {
-        setOuvriers(ouvriersRes.ouvriers);
+        setOuvriers(ouvriersRes.ouvriers.map((o) => hydrateContractuelOuvrier(o)));
       }
       if (pointagesRes.success && Array.isArray(pointagesRes.pointages)) {
-        setPointages(pointagesRes.pointages);
+        setPointages(pointagesRes.pointages.map((p) => hydrateContractuelPointage(p)));
       }
       if (tachesRes.success && Array.isArray(tachesRes.taches)) {
         setApiTaches(tachesRes.taches);
@@ -269,6 +282,15 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
     }
   }
 
+  const roulementTaskId = useMemo(() => {
+    const found = availableTaches.find(
+      (t) =>
+        t.id.toUpperCase().includes('ROULEMENT') ||
+        (t.nom || '').toUpperCase().includes('ROULEMENT')
+    );
+    return found ? found.id : null;
+  }, [availableTaches]);
+
   // Map des pointages par ouvrier_id pour la date sélectionnée
   const pointagesByWorker = useMemo(() => {
     const map = new Map<string, ContractuelPointage>();
@@ -278,48 +300,104 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
     return map;
   }, [pointages]);
 
+  // Map des remplacements déclarés pour chaque titulaire absent sur la date sélectionnée
+  const replacementsCoveringMap = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{ remplacantNom: string; chargeDh: number; serresText: string }>
+    >();
+    pointages.forEach((p) => {
+      if (p.present && p.est_remplacement_roulement && p.remplacement_de_ouvrier_id) {
+        const list = map.get(p.remplacement_de_ouvrier_id) || [];
+        const charge =
+          p.remplacement_charge_dh !== undefined && Number(p.remplacement_charge_dh) > 0
+            ? Number(p.remplacement_charge_dh)
+            : getProposedPointageMontant(p);
+        const serresTxt =
+          (p.remplacement_serres_noms && p.remplacement_serres_noms.join(', ')) ||
+          p.serres_texte ||
+          '—';
+        list.push({
+          remplacantNom: p.nom_complet || 'Remplaçant',
+          chargeDh: roundAmount(charge),
+          serresText: serresTxt,
+        });
+        map.set(p.remplacement_de_ouvrier_id, list);
+      }
+    });
+    return map;
+  }, [pointages]);
+
   // Résoudre le brouillon ou l'état sauvegardé d'un ouvrier
   const getWorkerDraft = (ouvrier: ContractuelOuvrier): WorkerDraft => {
     if (drafts[ouvrier.id]) {
       return drafts[ouvrier.id];
     }
+    const hWorker = hydrateContractuelOuvrier(ouvrier);
     const ptg = pointagesByWorker.get(ouvrier.id);
     if (ptg) {
+      const hPtg = hydrateContractuelPointage(ptg);
       const tIds =
-        Array.isArray(ptg.taches_ids) && ptg.taches_ids.length > 0
-          ? ptg.taches_ids
-          : (ptg.activites || []).map((a) => a.tache_id).filter(Boolean);
+        Array.isArray(hPtg.taches_ids) && hPtg.taches_ids.length > 0
+          ? hPtg.taches_ids
+          : (hPtg.activites || []).map((a) => a.tache_id).filter(Boolean);
       const sIds =
-        Array.isArray(ptg.serres_ids) && ptg.serres_ids.length > 0
-          ? ptg.serres_ids
-          : ptg.serre_id
-          ? [ptg.serre_id]
+        Array.isArray(hPtg.serres_ids) && hPtg.serres_ids.length > 0
+          ? hPtg.serres_ids
+          : hPtg.serre_id
+          ? [hPtg.serre_id]
           : [];
-      const montantProp = ptg.present
-        ? getProposedPointageMontant(ptg, ouvrier.prix_convenu)
+      const montantProp = hPtg.present
+        ? getProposedPointageMontant(hPtg, hWorker.prix_convenu)
         : 0;
 
       return {
-        present: Boolean(ptg.present),
-        domaineId: ptg.domaine_id || ouvrier.domaine_id || 'dom_d2',
+        present: Boolean(hPtg.present),
+        domaineId: hPtg.domaine_id || hWorker.domaine_id || 'dom_d2',
         tachesIds: tIds,
         serresIds: sIds,
-        heureDebut: ptg.heure_debut || '',
-        heureFin: ptg.heure_fin || '',
+        heureDebut: hPtg.heure_debut || '',
+        heureFin: hPtg.heure_fin || '',
         montantPropose: String(montantProp),
-        motifModification: ptg.motif_modification || '',
+        motifModification: hPtg.motif_modification || '',
+        estRemplacementRoulement: Boolean(hPtg.est_remplacement_roulement),
+        remplacementDeOuvrierId: hPtg.remplacement_de_ouvrier_id || '',
+        remplacementSerresIds: Array.isArray(hPtg.remplacement_serres_ids)
+          ? hPtg.remplacement_serres_ids
+          : [],
+        remplacementChargeDh:
+          hPtg.remplacement_charge_dh !== undefined && hPtg.remplacement_charge_dh !== null
+            ? String(hPtg.remplacement_charge_dh)
+            : String(montantProp),
       };
     }
 
+    const fixedSerres = getWorkerFixedSerres(hWorker, domaines, serres);
+    const fixedSerreIds =
+      fixedSerres.length > 0
+        ? fixedSerres.map((s) => s.id)
+        : Array.isArray(hWorker.serres_ids) && hWorker.serres_ids.length > 0
+        ? hWorker.serres_ids
+        : hWorker.serre_id
+        ? [hWorker.serre_id]
+        : [];
+    const defaultTachesIds =
+      isWorkerFixedRoulement(hWorker) && roulementTaskId ? [roulementTaskId] : [];
+    const initTarif = String(Number(hWorker.prix_convenu) || 0);
+
     return {
       present: null,
-      domaineId: ouvrier.domaine_id || 'dom_d2',
-      tachesIds: [],
-      serresIds: ouvrier.serre_id ? [ouvrier.serre_id] : [],
+      domaineId: hWorker.domaine_id || 'dom_d2',
+      tachesIds: defaultTachesIds,
+      serresIds: fixedSerreIds,
       heureDebut: '',
       heureFin: '',
-      montantPropose: String(Number(ouvrier.prix_convenu) || 0),
+      montantPropose: initTarif,
       motifModification: '',
+      estRemplacementRoulement: false,
+      remplacementDeOuvrierId: '',
+      remplacementSerresIds: [],
+      remplacementChargeDh: initTarif,
     };
   };
 
@@ -415,6 +493,37 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
     const serresIds = isPresent ? selectedSerresObjs.map((s) => s.id) : [];
     const serresNoms = isPresent ? selectedSerresObjs.map((s) => s.nom) : [];
 
+    // Validation remplacement Roulement si activé
+    let estRemp = isPresent && Boolean(d.estRemplacementRoulement);
+    let rempTitulaire: ContractuelOuvrier | undefined;
+    let rempSerresIds: string[] = [];
+    let rempSerresNoms: string[] = [];
+    let rempChargeDh = 0;
+
+    if (estRemp) {
+      if (!d.remplacementDeOuvrierId) {
+        showWorkerToast(
+          ouvrier.id,
+          'Sélectionnez le titulaire Roulement absent remplacé.',
+          true
+        );
+        return;
+      }
+      rempTitulaire = ouvriers.find((o) => o.id === d.remplacementDeOuvrierId);
+      const chosenSerreIds =
+        d.remplacementSerresIds.length > 0 ? d.remplacementSerresIds : serresIds;
+      rempSerresIds = chosenSerreIds;
+      rempSerresNoms = chosenSerreIds.map((sId) => {
+        const found = serres.find((s) => s.id === sId);
+        return found ? `${found.nom} (${found.code})` : sId;
+      });
+      const parsedCharge = parseFloat(d.remplacementChargeDh);
+      rempChargeDh =
+        !isNaN(parsedCharge) && parsedCharge > 0
+          ? roundAmount(parsedCharge)
+          : montantPropose;
+    }
+
     setSavingWorkerId(ouvrier.id);
     try {
       const res = await saveContractuelPointage({
@@ -438,12 +547,19 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
         heure_debut: isPresent && d.heureDebut ? d.heureDebut : null,
         heure_fin: isPresent && d.heureFin ? d.heureFin : null,
         duree_heures: dureeHeures,
+        est_remplacement_roulement: estRemp,
+        remplacement_de_ouvrier_id: estRemp ? d.remplacementDeOuvrierId : null,
+        remplacement_de_nom: estRemp ? rempTitulaire?.nom_complet || null : null,
+        remplacement_serres_ids: estRemp ? rempSerresIds : [],
+        remplacement_serres_noms: estRemp ? rempSerresNoms : [],
+        remplacement_charge_dh: estRemp ? rempChargeDh : 0,
       });
 
       if (res.success && res.pointage) {
+        const hydratedSaved = hydrateContractuelPointage(res.pointage);
         setPointages((prev) => {
           const filtered = prev.filter((p) => p.ouvrier_id !== ouvrier.id);
-          return [...filtered, res.pointage!];
+          return [...filtered, hydratedSaved];
         });
         setDrafts((prev) => {
           const copy = { ...prev };
@@ -531,6 +647,10 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
       heureFin: '',
       montantPropose: '0',
       motifModification: '',
+      estRemplacementRoulement: false,
+      remplacementDeOuvrierId: '',
+      remplacementSerresIds: [],
+      remplacementChargeDh: '0',
     };
     updateDraft(ouvrier, nextDraft);
     await handlePersistWorker(ouvrier, 'BROUILLON', nextDraft);
@@ -1123,6 +1243,26 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
               ? ptg!.historique_validations!
               : [];
 
+            const workerIsRoulement = isWorkerFixedRoulement(ouvrier);
+            const workerFixedSerres = getWorkerFixedSerres(ouvrier, domaines, serres);
+            const coveredReplacements = replacementsCoveringMap.get(ouvrier.id) || [];
+
+            const titulaireCandidates = ouvriers
+              .filter((o) => o.id !== ouvrier.id)
+              .sort((a, b) => {
+                const aR = isWorkerFixedRoulement(a) ? 0 : 1;
+                const bR = isWorkerFixedRoulement(b) ? 0 : 1;
+                if (aR !== bR) return aR - bR;
+                return a.nom_complet.localeCompare(b.nom_complet);
+              });
+
+            const replacedTitulaireObj = draft.remplacementDeOuvrierId
+              ? ouvriers.find((o) => o.id === draft.remplacementDeOuvrierId)
+              : undefined;
+            const replacedTitulaireFixedSerres = replacedTitulaireObj
+              ? getWorkerFixedSerres(replacedTitulaireObj, domaines, serres)
+              : [];
+
             return (
               <div
                 key={ouvrier.id}
@@ -1153,6 +1293,11 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
                       <span className="text-[10px] font-black bg-indigo-50 text-indigo-800 px-2 py-0.5 rounded-md border border-indigo-200">
                         Domaine {getDomaineLabel(ouvrier.domaine_id)}
                       </span>
+                      {workerIsRoulement && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-black bg-indigo-100 text-indigo-900 px-2 py-0.5 rounded-md border border-indigo-200">
+                          <Repeat className="w-3 h-3" /> Roulement fixe
+                        </span>
+                      )}
                       <span
                         className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${getValidationBadgeClasses(
                           statutWorkflow
@@ -1169,11 +1314,27 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
 
                     <div className="text-xs text-slate-600 flex items-center gap-2 flex-wrap">
                       <span>
-                        Tarif initial catalogue :{' '}
+                        Tarif initial :{' '}
                         <strong className="font-mono text-emerald-800 bg-emerald-100/70 px-1.5 py-0.5 rounded-md">
                           {tarifInitial} DH
                         </strong>
                       </span>
+
+                      {workerFixedSerres.length > 0 && (
+                        <span className="text-[11px] font-semibold text-slate-600">
+                          • Serres fixes :{' '}
+                          <strong className="text-slate-800">
+                            {workerFixedSerres.map((s) => s.nom).join(', ')}
+                          </strong>
+                        </span>
+                      )}
+
+                      {draft.present === true && draft.estRemplacementRoulement && replacedTitulaireObj && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-black bg-indigo-50 text-indigo-900 px-2 py-0.5 rounded-md border border-indigo-300">
+                          <Repeat className="w-3 h-3" />
+                          Remplaçant de {replacedTitulaireObj.nom_complet} ({draft.remplacementChargeDh || montantProposeNum} DH)
+                        </span>
+                      )}
 
                       {tarifChanged && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-black bg-amber-100 text-amber-900 px-2 py-0.5 rounded-md border border-amber-300">
@@ -1198,6 +1359,21 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
                         </span>
                       )}
                     </div>
+
+                    {coveredReplacements.length > 0 && (
+                      <div className="mt-1 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 font-semibold flex flex-wrap items-center gap-2">
+                        <Repeat className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span>
+                          Remplacé aujourd&apos;hui par{' '}
+                          {coveredReplacements
+                            .map(
+                              (c) =>
+                                `${c.remplacantNom} (${c.serresText} — charge déduite : ${c.chargeDh} DH)`
+                            )
+                            .join(' ; ')}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* BOUTONS PRÉSENCE / ABSENCE + MONTANT PROPOSÉ */}
@@ -1536,6 +1712,145 @@ export const ContractuelCaporalView: React.FC<ContractuelCaporalViewProps> = ({
                           })
                         )}
                       </div>
+                    </div>
+
+                    {/* REMPLACEMENT ROULEMENT (TITULAIRE ABSENT) */}
+                    <div className="p-2.5 bg-indigo-50/70 rounded-xl border border-indigo-200 space-y-2">
+                      <label className="flex items-center gap-2 text-xs font-black text-indigo-950 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={isLockedForCaporal}
+                          checked={draft.estRemplacementRoulement}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            const nextTaches =
+                              checked &&
+                              roulementTaskId &&
+                              !draft.tachesIds.includes(roulementTaskId)
+                                ? [...draft.tachesIds, roulementTaskId]
+                                : draft.tachesIds;
+                            updateDraft(ouvrier, {
+                              estRemplacementRoulement: checked,
+                              tachesIds: nextTaches,
+                              remplacementChargeDh:
+                                draft.remplacementChargeDh || draft.montantPropose,
+                            });
+                          }}
+                          className="rounded text-indigo-700 w-4 h-4"
+                        />
+                        <Repeat className="w-3.5 h-3.5 text-indigo-700" />
+                        <span>
+                          Remplacement Roulement (remplace un titulaire fixe absent — charge déduite du titulaire)
+                        </span>
+                      </label>
+
+                      {draft.estRemplacementRoulement && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                          <div>
+                            <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                              Titulaire absent remplacé <span className="text-rose-600">*</span>
+                            </label>
+                            <select
+                              value={draft.remplacementDeOuvrierId}
+                              disabled={isLockedForCaporal}
+                              onChange={(e) => {
+                                const titId = e.target.value;
+                                const titObj = ouvriers.find((o) => o.id === titId);
+                                const titFixedSerres = titObj
+                                  ? getWorkerFixedSerres(titObj, domaines, serres)
+                                  : [];
+                                const titSerreIds = titFixedSerres.map((s) => s.id);
+                                updateDraft(ouvrier, {
+                                  remplacementDeOuvrierId: titId,
+                                  remplacementSerresIds: titSerreIds,
+                                  serresIds:
+                                    titSerreIds.length > 0 ? titSerreIds : draft.serresIds,
+                                  domaineId: titObj?.domaine_id || draft.domaineId,
+                                  remplacementChargeDh:
+                                    draft.remplacementChargeDh || draft.montantPropose,
+                                });
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-white border border-indigo-300 rounded-xl text-xs font-bold text-slate-900 outline-none"
+                            >
+                              <option value="">-- Choisir le titulaire absent --</option>
+                              {titulaireCandidates.map((cand) => {
+                                const candPtg = pointagesByWorker.get(cand.id);
+                                const candStatus = !candPtg
+                                  ? 'Non pointé'
+                                  : candPtg.present
+                                  ? 'Présent'
+                                  : 'ABSENT';
+                                const fixedList = getWorkerFixedSerres(cand, domaines, serres)
+                                  .map((s) => s.code)
+                                  .join(', ');
+                                return (
+                                  <option key={cand.id} value={cand.id}>
+                                    {cand.nom_complet} [{candStatus}]
+                                    {fixedList ? ` — ${fixedList}` : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                              Charge remplacement déduite du titulaire (DH)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              disabled={isLockedForCaporal}
+                              value={draft.remplacementChargeDh}
+                              onChange={(e) =>
+                                updateDraft(ouvrier, { remplacementChargeDh: e.target.value })
+                              }
+                              className="w-full px-2.5 py-1.5 bg-white border border-indigo-300 rounded-xl text-xs font-mono font-black text-indigo-950 outline-none"
+                            />
+                          </div>
+
+                          {replacedTitulaireFixedSerres.length > 0 && (
+                            <div className="sm:col-span-2 space-y-1">
+                              <span className="text-[10px] font-black uppercase text-slate-600 block">
+                                Serres du titulaire reprises en remplacement :
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {replacedTitulaireFixedSerres.map((s) => {
+                                  const activeIds =
+                                    draft.remplacementSerresIds.length > 0
+                                      ? draft.remplacementSerresIds
+                                      : draft.serresIds;
+                                  const isSel = activeIds.includes(s.id);
+                                  return (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      disabled={isLockedForCaporal}
+                                      onClick={() => {
+                                        const next = isSel
+                                          ? activeIds.filter((x) => x !== s.id)
+                                          : [...activeIds, s.id];
+                                        updateDraft(ouvrier, {
+                                          remplacementSerresIds: next,
+                                          serresIds: next.length > 0 ? next : draft.serresIds,
+                                        });
+                                      }}
+                                      className={`px-2 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                        isSel
+                                          ? 'bg-indigo-700 text-white border-indigo-700'
+                                          : 'bg-white text-slate-700 border-indigo-200'
+                                      }`}
+                                    >
+                                      {s.nom} ({s.code})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
