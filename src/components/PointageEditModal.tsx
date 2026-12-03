@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { Ouvrier, Pointage, Domaine } from '../types';
 import { formatDateJJMM } from '../utils/whatsappFormatter';
+import { getTodayIsoDate } from '../utils/dateUtils';
 
 interface PointageEditModalProps {
   isOpen: boolean;
@@ -60,7 +61,7 @@ export const PointageEditModal: React.FC<PointageEditModalProps> = ({
   onChangeDomaine,
   onDeletePointage,
 }) => {
-  const todayIso = new Date().toISOString().split('T')[0];
+  const todayIso = getTodayIsoDate();
   const isPastDate = date !== todayIso;
   const dateFormatee = formatDateJJMM(date);
 

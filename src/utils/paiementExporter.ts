@@ -66,6 +66,7 @@ export const PAIEMENT_TARIFFS_STORAGE_PREFIX = 'agripointage_paiement_tariffs_v1
 export const PAIEMENT_EXPORTS_HISTORY_PREFIX = 'agripointage_paiement_exports_history_v1';
 export const PAIEMENT_HOURS_OVERRIDES_PREFIX = 'agripointage_paiement_hours_overrides_v1';
 export const PAIEMENT_VARIETY_OVERRIDES_PREFIX = 'agripointage_paiement_variety_overrides_v1';
+export const PAIEMENT_MANUAL_AMOUNTS_PREFIX = 'agripointage_paiement_manual_amounts_v1';
 
 export const PAIEMENT_POINTAGE_COLUMNS = ADMIN_EXPORT_EXCEL_COLUMNS;
 export const validatePaiementExcelTemplate = validateAdminExcelTemplate;
@@ -227,6 +228,8 @@ export interface PaiementDomaineTotal {
   totalDH: number;
 }
 
+export type PaiementSnapshotStatus = 'BROUILLON' | 'VALIDÉE';
+
 export interface PaiementPreviewResult {
   dateIso: string;
   rows: PaiementExcelRow[];
@@ -237,6 +240,10 @@ export interface PaiementPreviewResult {
   tariffsApplied: PaiementTariffsConfig;
   isHistoricalFrozen: boolean;
   frozenSnapshot?: PaiementExportSnapshot | null;
+  draftSnapshot?: PaiementExportSnapshot | null;
+  newDataDetectedSinceLastExport?: boolean;
+  newPointagesCountSinceSnapshot?: number;
+  snapshotDiffSummary?: string;
   blockedVarietyRowsCount: number;
   blockedMissingQuantityRowsCount: number;
   blockedMissingQuantityWorkers: Array<{
@@ -265,6 +272,7 @@ export interface PaiementExportSnapshot {
   companyId: string;
   dateIso: string;
   domaineFilter: string;
+  status?: PaiementSnapshotStatus;
   exportedAt: string;
   exportedById: string;
   exportedByNom: string;
@@ -807,7 +815,13 @@ export function resetPaiementTariffsToDefaults(
   });
 }
 
-// ------------------------- HISTORIQUE NON-RÉTROACTIF -------------------------
+// ------------------------- HISTORIQUE NON-RÉTROACTIF & BROUILLON / VALIDÉE -------------------------
+
+export function normalizePaiementSnapshotStatus(status?: unknown): PaiementSnapshotStatus {
+  const clean = String(status || '').trim().toUpperCase();
+  if (clean === 'BROUILLON') return 'BROUILLON';
+  return 'VALIDÉE';
+}
 
 export function loadPaiementExportHistory(companyId: string): PaiementExportSnapshot[] {
   const store = getStorageSafe();
@@ -816,7 +830,14 @@ export function loadPaiementExportHistory(companyId: string): PaiementExportSnap
     const raw = store.getItem(`${PAIEMENT_EXPORTS_HISTORY_PREFIX}:${companyId}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((s) => s && typeof s === 'object')
+      .map((s) => ({
+        ...s,
+        status: normalizePaiementSnapshotStatus(s.status),
+      }))
+      .sort((a, b) => String(b.exportedAt || '').localeCompare(String(a.exportedAt || '')));
   } catch {
     return [];
   }
@@ -827,7 +848,9 @@ export function getFrozenSnapshotForDate(
   dateIso: string,
   domaineFilter: string = 'ALL'
 ): PaiementExportSnapshot | null {
-  const history = loadPaiementExportHistory(companyId);
+  const history = loadPaiementExportHistory(companyId).filter(
+    (s) => normalizePaiementSnapshotStatus(s.status) === 'VALIDÉE'
+  );
   const exact = history.find(
     (s) => s.dateIso === dateIso && s.domaineFilter === domaineFilter
   );
@@ -841,18 +864,110 @@ export function getFrozenSnapshotForDate(
   return null;
 }
 
+export function getDraftSnapshotForDate(
+  companyId: string,
+  dateIso: string,
+  domaineFilter: string = 'ALL'
+): PaiementExportSnapshot | null {
+  const drafts = loadPaiementExportHistory(companyId).filter(
+    (s) => normalizePaiementSnapshotStatus(s.status) === 'BROUILLON'
+  );
+  const exact = drafts.find(
+    (s) => s.dateIso === dateIso && s.domaineFilter === domaineFilter
+  );
+  if (exact) return exact;
+  if (domaineFilter !== 'ALL') {
+    const fullDay = drafts.find(
+      (s) => s.dateIso === dateIso && s.domaineFilter === 'ALL'
+    );
+    if (fullDay) return fullDay;
+  }
+  return null;
+}
+
+export function computeSnapshotLiveDiff(
+  liveRows: PaiementExcelRow[],
+  snapshot: PaiementExportSnapshot | null | undefined,
+  domaineShortFilter: string = 'ALL'
+): {
+  hasNewData: boolean;
+  addedCount: number;
+  changedCount: number;
+  removedCount: number;
+  summary?: string;
+} {
+  if (!snapshot) {
+    return { hasNewData: false, addedCount: 0, changedCount: 0, removedCount: 0 };
+  }
+  const snapRows = (snapshot.rows || []).filter(
+    (r) => domaineShortFilter === 'ALL' || r.domaineShort === domaineShortFilter
+  );
+  const snapByKey = new Map<string, PaiementExcelRow>();
+  for (const r of snapRows) {
+    snapByKey.set(r.rowKey, r);
+  }
+  const liveByKey = new Map<string, PaiementExcelRow>();
+  for (const r of liveRows) {
+    liveByKey.set(r.rowKey, r);
+  }
+
+  let addedCount = 0;
+  let changedCount = 0;
+  let removedCount = 0;
+
+  for (const r of liveRows) {
+    const prev = snapByKey.get(r.rowKey);
+    if (!prev) {
+      addedCount += 1;
+    } else if (
+      prev.remuneration !== r.remuneration ||
+      String(prev.serreId || '') !== String(r.serreId || '') ||
+      String(prev.quantiteMetrique ?? '') !== String(r.quantiteMetrique ?? '') ||
+      String(prev.heureDeb || '') !== String(r.heureDeb || '') ||
+      String(prev.heureFin || '') !== String(r.heureFin || '')
+    ) {
+      changedCount += 1;
+    }
+  }
+
+  for (const r of snapRows) {
+    if (!liveByKey.has(r.rowKey)) {
+      removedCount += 1;
+    }
+  }
+
+  const hasNewData = addedCount > 0 || changedCount > 0 || removedCount > 0;
+  if (!hasNewData) {
+    return { hasNewData: false, addedCount: 0, changedCount: 0, removedCount: 0 };
+  }
+
+  const parts: string[] = [];
+  if (addedCount > 0) parts.push(`+${addedCount} nouveau(x) pointage(s)`);
+  if (changedCount > 0) parts.push(`${changedCount} ligne(s) modifiée(s)`);
+  if (removedCount > 0) parts.push(`${removedCount} ligne(s) retirée(s)`);
+  return {
+    hasNewData: true,
+    addedCount,
+    changedCount,
+    removedCount,
+    summary: parts.join(' · '),
+  };
+}
+
 /**
- * Enregistre un snapshot d'export figé (sans plafond artificiel de 120 entrées).
+ * Enregistre un snapshot d'export (BROUILLON recalculable ou VALIDÉE strictement immuable).
+ * Conserve l'historique complet des exports sans jamais écraser un export VALIDÉE existant.
  */
 export function savePaiementExportSnapshot(
   user: Pick<UserAccount, 'id' | 'role' | 'module_attribue' | 'username' | 'nom' | 'actif'> | null | undefined,
   snapshot: Omit<PaiementExportSnapshot, 'id' | 'exportedAt' | 'exportedById' | 'exportedByNom'> & {
     id?: string;
+    status?: PaiementSnapshotStatus;
     exportedAt?: string;
     exportedById?: string;
     exportedByNom?: string;
   }
-): { success: boolean; snapshot?: PaiementExportSnapshot; error?: string } {
+): { success: boolean; snapshot?: PaiementExportSnapshot; error?: string; quotaExceeded?: boolean } {
   if (!isAdminPaiementAuthorized(user)) {
     return {
       success: false,
@@ -860,26 +975,86 @@ export function savePaiementExportSnapshot(
     };
   }
   const store = getStorageSafe();
+  const nextStatus = normalizePaiementSnapshotStatus(snapshot.status);
+  const existing = snapshot.companyId ? loadPaiementExportHistory(snapshot.companyId) : [];
+
+  const existingSameIdValidated = snapshot.id
+    ? existing.find(
+        (s) => s.id === snapshot.id && normalizePaiementSnapshotStatus(s.status) === 'VALIDÉE'
+      )
+    : undefined;
+
+  if (existingSameIdValidated) {
+    return {
+      success: false,
+      error: `Le snapshot VALIDÉE (${existingSameIdValidated.id}) est strictement immuable et ne peut pas être écrasé.`,
+    };
+  }
+
+  const existingValidated = existing.find(
+    (s) =>
+      normalizePaiementSnapshotStatus(s.status) === 'VALIDÉE' &&
+      s.dateIso === snapshot.dateIso &&
+      (s.domaineFilter === snapshot.domaineFilter || s.domaineFilter === 'ALL')
+  );
+
+  if (existingValidated && nextStatus === 'VALIDÉE') {
+    return {
+      success: false,
+      error: `Un export VALIDÉE existe déjà pour le ${snapshot.dateIso} (${existingValidated.domaineFilter}). Il est strictement immuable.`,
+    };
+  }
+
   const entry: PaiementExportSnapshot = {
     ...snapshot,
-    id: snapshot.id || `exp_${snapshot.dateIso}_${snapshot.domaineFilter}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    status: nextStatus,
+    id:
+      snapshot.id ||
+      `exp_${nextStatus === 'BROUILLON' ? 'draft_' : ''}${snapshot.dateIso}_${snapshot.domaineFilter}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     exportedAt: snapshot.exportedAt || new Date().toISOString(),
     exportedById: snapshot.exportedById || user?.id || 'usr_admin',
     exportedByNom: snapshot.exportedByNom || user?.nom || user?.username || 'Admin',
   };
+
   if (store && snapshot.companyId) {
+    const storageKey = `${PAIEMENT_EXPORTS_HISTORY_PREFIX}:${snapshot.companyId}`;
+    // Conserver intégralement l'historique des exports (seul un ID identique est dédoublonné)
+    const filtered = existing.filter((s) => s.id !== entry.id);
+    const next = [entry, ...filtered].sort((a, b) =>
+      String(b.exportedAt || '').localeCompare(String(a.exportedAt || ''))
+    );
     try {
-      const existing = loadPaiementExportHistory(snapshot.companyId);
-      const filtered = existing.filter(
-        (s) => !(s.id === entry.id || (s.dateIso === snapshot.dateIso && s.domaineFilter === snapshot.domaineFilter))
-      );
-      // Conservation illimitée des snapshots historiques (aucune troncature à 120)
-      const next = [entry, ...filtered].sort((a, b) =>
-        String(b.exportedAt || '').localeCompare(String(a.exportedAt || ''))
-      );
-      store.setItem(`${PAIEMENT_EXPORTS_HISTORY_PREFIX}:${snapshot.companyId}`, JSON.stringify(next));
+      store.setItem(storageKey, JSON.stringify(next));
     } catch {
-      return { success: false, error: 'Impossible de sauvegarder l’historique d’export.' };
+      // En cas de quota localStorage saturé, libérer uniquement les plus anciens BROUILLON
+      // sans jamais supprimer un seul snapshot VALIDÉE.
+      let trimmed = [...next];
+      let saved = false;
+      while (!saved) {
+        const oldestDraftIndex = (() => {
+          for (let i = trimmed.length - 1; i >= 1; i--) {
+            if (normalizePaiementSnapshotStatus(trimmed[i].status) === 'BROUILLON') {
+              return i;
+            }
+          }
+          return -1;
+        })();
+        if (oldestDraftIndex === -1) break;
+        trimmed.splice(oldestDraftIndex, 1);
+        try {
+          store.setItem(storageKey, JSON.stringify(trimmed));
+          saved = true;
+        } catch {
+          // Continuer à libérer les anciens brouillons si besoin
+        }
+      }
+      if (!saved) {
+        return {
+          success: false,
+          quotaExceeded: true,
+          error: 'Espace de stockage local saturé : le fichier Excel est généré mais l’historique local n’a pas pu archiver ce snapshot.',
+        };
+      }
     }
   }
   return { success: true, snapshot: entry };
@@ -889,16 +1064,31 @@ export function mergePaiementSnapshots(
   localList: PaiementExportSnapshot[],
   remoteList: PaiementExportSnapshot[]
 ): PaiementExportSnapshot[] {
-  const byKey = new Map<string, PaiementExportSnapshot>();
+  const byId = new Map<string, PaiementExportSnapshot>();
   [...localList, ...remoteList].forEach((snap) => {
     if (!snap || !snap.dateIso) return;
-    const key = `${snap.dateIso}__${snap.domaineFilter || 'ALL'}`;
-    const prev = byKey.get(key);
-    if (!prev || String(snap.exportedAt || '') > String(prev.exportedAt || '')) {
-      byKey.set(key, snap);
+    const normalized: PaiementExportSnapshot = {
+      ...snap,
+      status: normalizePaiementSnapshotStatus(snap.status),
+    };
+    const key =
+      normalized.id ||
+      `${normalized.dateIso}__${normalized.domaineFilter || 'ALL'}__${normalized.exportedAt || ''}`;
+    const prev = byId.get(key);
+    if (!prev) {
+      byId.set(key, normalized);
+    } else if (
+      normalizePaiementSnapshotStatus(prev.status) !== 'VALIDÉE' &&
+      normalized.status === 'VALIDÉE'
+    ) {
+      byId.set(key, normalized);
+    } else if (String(normalized.exportedAt || '') > String(prev.exportedAt || '')) {
+      if (normalizePaiementSnapshotStatus(prev.status) !== 'VALIDÉE') {
+        byId.set(key, normalized);
+      }
     }
   });
-  return Array.from(byKey.values()).sort((a, b) =>
+  return Array.from(byId.values()).sort((a, b) =>
     String(b.exportedAt || '').localeCompare(String(a.exportedAt || ''))
   );
 }
@@ -1118,6 +1308,7 @@ export async function syncLoadPaiementSnapshotsFromSupabase(
           companyId: String(row.company_id || companyId),
           dateIso: String(row.date_iso || ''),
           domaineFilter: String(row.domaine_filter || 'ALL'),
+          status: normalizePaiementSnapshotStatus(row.status),
           exportedAt: String(row.exported_at || ''),
           exportedById: String(row.exported_by_id || ''),
           exportedByNom: String(row.exported_by_nom || 'Admin'),
@@ -1166,6 +1357,7 @@ export async function syncSavePaiementSnapshotToSupabase(
     company_id: snapshot.companyId,
     date_iso: snapshot.dateIso,
     domaine_filter: snapshot.domaineFilter || 'ALL',
+    status: normalizePaiementSnapshotStatus(snapshot.status),
     filename: snapshot.filename,
     tariffs_snapshot: snapshot.tariffsSnapshot,
     tariff_version: snapshot.tariffsSnapshot?.version || 1,
@@ -1190,7 +1382,17 @@ export async function syncSavePaiementSnapshotToSupabase(
   }
 
   try {
-    const { error } = await client.from('paiement_export_snapshots').insert(payload);
+    let { error } = await client.from('paiement_export_snapshots').insert(payload);
+    if (
+      error &&
+      (error.code === '42703' ||
+        error.code === 'PGRST204' ||
+        String(error.message || '').toLowerCase().includes('status'))
+    ) {
+      const { status: _ignoredStatus, ...fallbackPayload } = payload;
+      const retryRes = await client.from('paiement_export_snapshots').insert(fallbackPayload);
+      error = retryRes.error;
+    }
     if (error) {
       const isDuplicate =
         error.code === '23505' || String(error.message || '').toLowerCase().includes('duplicate');
@@ -1395,7 +1597,17 @@ export async function flushPaiementSyncQueue(
           .upsert(op.data, { onConflict: 'company_id' });
         if (error) throw error;
       } else if (op.table === 'paiement_export_snapshots') {
-        const { error } = await client.from('paiement_export_snapshots').insert(op.data);
+        let { error } = await client.from('paiement_export_snapshots').insert(op.data);
+        if (
+          error &&
+          (error.code === '42703' ||
+            error.code === 'PGRST204' ||
+            String(error.message || '').toLowerCase().includes('status'))
+        ) {
+          const { status: _ignoredStatus, ...fallbackData } = op.data || {};
+          const retryRes = await client.from('paiement_export_snapshots').insert(fallbackData);
+          error = retryRes.error;
+        }
         if (error) {
           const isDuplicate =
             error.code === '23505' || String(error.message || '').toLowerCase().includes('duplicate');
@@ -1582,6 +1794,36 @@ export function saveVarietyOverridesForDate(
   if (!store || !companyId || !dateIso) return;
   try {
     store.setItem(`${PAIEMENT_VARIETY_OVERRIDES_PREFIX}:${companyId}:${dateIso}`, JSON.stringify(overrides));
+  } catch {
+    // Quota ignoré
+  }
+}
+
+export function loadManualAmountsForDate(
+  companyId: string,
+  dateIso: string
+): Record<string, PaiementManualAmountOverride> {
+  const store = getStorageSafe();
+  if (!store || !companyId || !dateIso) return {};
+  try {
+    const raw = store.getItem(`${PAIEMENT_MANUAL_AMOUNTS_PREFIX}:${companyId}:${dateIso}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveManualAmountsForDate(
+  companyId: string,
+  dateIso: string,
+  amounts: Record<string, PaiementManualAmountOverride>
+): void {
+  const store = getStorageSafe();
+  if (!store || !companyId || !dateIso) return;
+  try {
+    store.setItem(`${PAIEMENT_MANUAL_AMOUNTS_PREFIX}:${companyId}:${dateIso}`, JSON.stringify(amounts));
   } catch {
     // Quota ignoré
   }
@@ -1987,7 +2229,8 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     respectFrozenSnapshot = true,
   } = params;
 
-  // Non-rétroactivité : si la date a déjà été exportée/figée historiquement, retourner le snapshot figé
+  // Non-rétroactivité stricte : seul un snapshot VALIDÉE fige la date de manière immuable.
+  // Un snapshot BROUILLON ne bloque jamais les nouveaux pointages ni le recalcul.
   if (respectFrozenSnapshot) {
     const frozen = getFrozenSnapshotForDate(companyId, dateIso, domaineFilter);
     if (frozen) {
@@ -2003,6 +2246,8 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
         (r) => normalizedFilterFrozen === 'ALL' || r.domaineShort === normalizedFilterFrozen
       );
       const aggregated = aggregatePaiementTotals(filteredFrozenRows);
+      const liveForDiff = buildPaiementRows({ ...params, respectFrozenSnapshot: false });
+      const diff = computeSnapshotLiveDiff(liveForDiff.rows, frozen, normalizedFilterFrozen);
       return {
         dateIso,
         rows: filteredFrozenRows,
@@ -2013,6 +2258,10 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
         tariffsApplied: frozen.tariffsSnapshot,
         isHistoricalFrozen: true,
         frozenSnapshot: frozen,
+        draftSnapshot: null,
+        newDataDetectedSinceLastExport: diff.hasNewData,
+        newPointagesCountSinceSnapshot: diff.addedCount,
+        snapshotDiffSummary: diff.summary,
         blockedVarietyRowsCount: 0,
         blockedMissingQuantityRowsCount: 0,
         blockedMissingQuantityWorkers: [],
@@ -2905,6 +3154,12 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
   const blockedVarietyRowsCount = rows.filter((r) => r.needsVarietySelection).length;
   const blockedMissingQuantityRowsCount = rows.filter((r) => r.missingQuantityBlocked).length;
   const blockedManualPaymentRowsCount = rows.filter((r) => r.manualPaymentBlocked).length;
+  const draftSnapshot = respectFrozenSnapshot
+    ? getDraftSnapshotForDate(companyId, dateIso, domaineFilter)
+    : null;
+  const draftDiff = draftSnapshot
+    ? computeSnapshotLiveDiff(rows, draftSnapshot, normalizedFilter)
+    : { hasNewData: false, addedCount: 0, summary: undefined };
 
   return {
     dateIso,
@@ -2916,6 +3171,10 @@ export function buildPaiementRows(params: BuildPaiementParams): PaiementPreviewR
     tariffsApplied: tariffs,
     isHistoricalFrozen: false,
     frozenSnapshot: null,
+    draftSnapshot,
+    newDataDetectedSinceLastExport: draftDiff.hasNewData,
+    newPointagesCountSinceSnapshot: draftDiff.addedCount,
+    snapshotDiffSummary: draftDiff.summary,
     blockedVarietyRowsCount,
     blockedMissingQuantityRowsCount,
     blockedMissingQuantityWorkers,
@@ -3256,12 +3515,15 @@ function triggerExcelDownload(buffer: Uint8Array, filename: string): void {
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
+    link.rel = 'noopener';
+    link.target = '_self';
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     setTimeout(() => {
       URL.revokeObjectURL(url);
-    }, 1500);
+    }, 30000);
   }
 }
 
@@ -3275,6 +3537,7 @@ export async function exportPaiementExcel(params: {
   includeTotauxSheet?: boolean;
   skipBrowserDownload?: boolean;
   persistSnapshot?: boolean;
+  snapshotStatus?: PaiementSnapshotStatus;
 }): Promise<{
   success: boolean;
   filename: string;
@@ -3285,6 +3548,7 @@ export async function exportPaiementExcel(params: {
   workbook?: ExcelJS.Workbook;
   buffer?: Uint8Array;
   snapshot?: PaiementExportSnapshot;
+  warning?: string;
   error?: string;
 }> {
   if (!isAdminPaiementAuthorized(params.currentUser)) {
@@ -3307,6 +3571,7 @@ export async function exportPaiementExcel(params: {
     includeTotauxSheet = true,
     skipBrowserDownload = false,
     persistSnapshot = true,
+    snapshotStatus = 'VALIDÉE',
   } = params;
 
   if (!templateBuffer || templateBuffer.byteLength === 0) {
@@ -3373,7 +3638,11 @@ export async function exportPaiementExcel(params: {
   }
 
   try {
-    const filename = getExportPaiementFilename(preview.dateIso, domaineFilter, domaines);
+    const baseFilename = getExportPaiementFilename(preview.dateIso, domaineFilter, domaines);
+    const filename =
+      snapshotStatus === 'BROUILLON'
+        ? baseFilename.replace(/\.xlsx$/i, '_BROUILLON.xlsx')
+        : baseFilename;
     const { workbook, usedTemplateFile } = await buildPaiementWorkbookFromTemplate({
       dateIso: preview.dateIso,
       rows: preview.rows,
@@ -3387,11 +3656,13 @@ export async function exportPaiementExcel(params: {
     const buffer = rawOut instanceof Uint8Array ? rawOut : new Uint8Array(rawOut);
 
     let savedSnapshot: PaiementExportSnapshot | undefined;
+    let exportWarning: string | undefined;
     if (persistSnapshot && !preview.isHistoricalFrozen) {
       const snapRes = savePaiementExportSnapshot(params.currentUser, {
         companyId,
         dateIso: preview.dateIso,
         domaineFilter: domaineFilter || 'ALL',
+        status: snapshotStatus,
         filename,
         tariffsSnapshot: preview.tariffsApplied,
         rows: preview.rows,
@@ -3399,7 +3670,22 @@ export async function exportPaiementExcel(params: {
         grandTotalDH: preview.grandTotalDH,
         totalOuvriersDistincts: preview.totalOuvriersDistincts,
       });
-      savedSnapshot = snapRes.snapshot;
+      if (!snapRes.success) {
+        if (snapRes.quotaExceeded) {
+          exportWarning = snapRes.error;
+        } else {
+          return {
+            success: false,
+            filename: '',
+            totalLignes: 0,
+            grandTotalDH: 0,
+            usedTemplateFile: false,
+            error: snapRes.error || 'Impossible de sauvegarder ce snapshot.',
+          };
+        }
+      } else {
+        savedSnapshot = snapRes.snapshot;
+      }
     }
 
     if (!skipBrowserDownload) {
@@ -3415,6 +3701,7 @@ export async function exportPaiementExcel(params: {
       workbook,
       buffer,
       snapshot: savedSnapshot || preview.frozenSnapshot || undefined,
+      warning: exportWarning,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Erreur lors de la génération Excel.';

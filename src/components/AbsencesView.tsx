@@ -8,6 +8,7 @@ import React, { useState } from 'react';
 import { UserX, Search, CheckCircle, Info, Sparkles } from 'lucide-react';
 import { Ouvrier, Tache, Domaine, Serre } from '../types';
 import { TaskModal } from './TaskModal';
+import { PointWorkerResult } from '../hooks/useAgriPointage';
 
 interface AbsencesViewProps {
   absents: Ouvrier[];
@@ -23,10 +24,7 @@ interface AbsencesViewProps {
     domaineId?: string,
     serreId?: string | null,
     serreNom?: string | null
-  ) => {
-    success: boolean;
-    message?: string;
-  };
+  ) => Promise<PointWorkerResult> | PointWorkerResult;
   onUpdateTask: (pointageId: string, tacheId: string | null) => void;
   selectedDate: string;
   isReadOnly?: boolean;
@@ -62,18 +60,29 @@ export const AbsencesView: React.FC<AbsencesViewProps> = ({
     setTaskModalOpen(true);
   };
 
-  const handleConfirmLatePointage = (
+  const handleConfirmLatePointage = async (
     tacheId: string | null,
     domaineId: string
   ) => {
     if (!selectedAbsent) return;
-    const res = onPointWorker(selectedAbsent.id, tacheId, domaineId, null, null);
-    if (res.success) {
-      setJustPointedMessage(`✓ Retardataire pointé : #${selectedAbsent.numero} ${selectedAbsent.nom}`);
-      setTimeout(() => setJustPointedMessage(null), 3000);
-    }
+    const worker = selectedAbsent;
     setTaskModalOpen(false);
     setSelectedAbsent(null);
+    const res = await onPointWorker(worker.id, tacheId, domaineId, null, null);
+    if (res.success) {
+      if (res.syncState === 'synced') {
+        setJustPointedMessage(`✓ Synchronisé et confirmé : #${worker.numero} ${worker.nom}`);
+      } else if (res.syncState === 'sync_error') {
+        setJustPointedMessage(
+          `⚠ Enregistré localement (erreur synchro) : #${worker.numero} ${worker.nom}${res.syncError ? ` — ${res.syncError}` : ''}`
+        );
+      } else {
+        setJustPointedMessage(
+          `⏳ Enregistré localement — synchro en attente : #${worker.numero} ${worker.nom}`
+        );
+      }
+      setTimeout(() => setJustPointedMessage(null), 4000);
+    }
   };
 
   return (

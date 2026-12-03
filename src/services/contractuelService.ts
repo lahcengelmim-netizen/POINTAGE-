@@ -9,6 +9,7 @@
 
 import * as XLSX from 'xlsx';
 import { supabase } from './supabaseClient';
+import { getTodayIsoDate } from '../utils/dateUtils';
 import {
   ContractuelContrat,
   ContractuelOuvrier,
@@ -1502,7 +1503,7 @@ export function exportContractuellesExcel(params: {
   filterDesc?: string;
 }) {
   const { pointages, allOuvriers, date, filterDesc } = params;
-  const dateFormatted = date || new Date().toISOString().slice(0, 10);
+  const dateFormatted = date || getTodayIsoDate();
 
   // Tous les ouvriers actifs pour cette sélection
   const totalOuvriers = allOuvriers.length;

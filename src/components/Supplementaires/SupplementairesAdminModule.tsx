@@ -17,6 +17,7 @@
  */
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { getTodayIsoDate } from '../../utils/dateUtils';
 import {
   Clock,
   Briefcase,
@@ -204,7 +205,7 @@ export const SupplementairesAdminModule: React.FC<SupplementairesAdminModuleProp
   // -------------------------------------------------------------------------
   // FORMULAIRE DE SAISIE COMMUNE & SPÉCIFIQUE
   // -------------------------------------------------------------------------
-  const [formDate, setFormDate] = useState<string>(selectedDate || new Date().toISOString().split('T')[0]);
+  const [formDate, setFormDate] = useState<string>(selectedDate || getTodayIsoDate());
   const [workerNumberInput, setWorkerNumberInput] = useState<string>('');
   const [selectedHeureWorkerId, setSelectedHeureWorkerId] = useState<string | null>(null);
   const [selectedDomaineId, setSelectedDomaineId] = useState<string>(domaines[0]?.id || 'D1');
@@ -1034,7 +1035,7 @@ export const SupplementairesAdminModule: React.FC<SupplementairesAdminModuleProp
               <button
                 type="button"
                 onClick={() => {
-                  const todayStr = new Date().toISOString().split('T')[0];
+                  const todayStr = getTodayIsoDate();
                   setFormDate(todayStr);
                   onSelectDate(todayStr);
                 }}

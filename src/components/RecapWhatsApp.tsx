@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Sparkles,
   Banknote,
+  RefreshCw,
 } from 'lucide-react';
 import { CalculFinancierPointageResult } from '../utils/pointageFinancier';
 import { AffectationTache, Domaine, Ouvrier, Pointage, Serre, Tache } from '../types';
@@ -41,6 +42,10 @@ interface RecapWhatsAppProps {
   totalSupp?: number;
   pointageFinancier?: CalculFinancierPointageResult;
   pointesDetails?: RecapPointageDetail[];
+  pendingPointageCount?: number;
+  isSyncing?: boolean;
+  lastSyncAt?: string | null;
+  onRefreshSync?: () => Promise<void> | void;
 }
 
 export const RecapWhatsApp: React.FC<RecapWhatsAppProps> = ({
@@ -51,6 +56,10 @@ export const RecapWhatsApp: React.FC<RecapWhatsAppProps> = ({
   totalSupp = 0,
   pointageFinancier,
   pointesDetails = [],
+  pendingPointageCount = 0,
+  isSyncing = false,
+  lastSyncAt = null,
+  onRefreshSync,
 }) => {
   const [copied, setCopied] = useState(false);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
@@ -102,6 +111,45 @@ export const RecapWhatsApp: React.FC<RecapWhatsAppProps> = ({
 
   return (
     <div className="space-y-3 pb-24">
+      {/* Barre de statut multi-appareils & actualisation Supabase */}
+      {(onRefreshSync || pendingPointageCount > 0 || lastSyncAt) && (
+        <div
+          className={`rounded-2xl px-3 py-2 border text-xs flex items-center justify-between gap-2 ${
+            pendingPointageCount > 0
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : 'bg-white border-slate-200 text-slate-700'
+          }`}
+        >
+          <div className="min-w-0">
+            <div className="font-black truncate">
+              {pendingPointageCount > 0
+                ? `${pendingPointageCount} pointage(s) en attente de synchronisation`
+                : 'Données partagées D1–D5 (Supabase + local)'}
+            </div>
+            {lastSyncAt && (
+              <div className="text-[10px] text-slate-500">
+                Dernière synchro :{' '}
+                {new Date(lastSyncAt).toLocaleTimeString('fr-FR', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </div>
+            )}
+          </div>
+          {onRefreshSync && (
+            <button
+              type="button"
+              disabled={isSyncing}
+              onClick={() => void onRefreshSync()}
+              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-black text-[11px] transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Synchro...' : 'Actualiser'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Barre d'actions principales à gros boutons */}
       <div className="grid grid-cols-2 gap-2">
         {/* Bouton COPIER */}

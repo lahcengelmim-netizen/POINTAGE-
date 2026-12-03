@@ -10,6 +10,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
+import { getTodayIsoDate, shiftLocalIsoDate } from '../../utils/dateUtils';
 import {
   Filter,
   FileSpreadsheet,
@@ -98,12 +99,8 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
 }) => {
   const effectiveReadOnly = isReadOnly || currentUser.role === 'lecteur';
   const isAdmin = currentUser.role === 'admin' && !effectiveReadOnly;
-  const todayStr = new Date().toISOString().split('T')[0];
-  const [startDate, setStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 29);
-    return d.toISOString().split('T')[0];
-  });
+  const todayStr = getTodayIsoDate();
+  const [startDate, setStartDate] = useState<string>(() => shiftLocalIsoDate(todayStr, -29));
   const [endDate, setEndDate] = useState<string>(todayStr);
 
   // Filtres multicritères
@@ -241,21 +238,16 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
 
   const handleApplyPreset = (preset: 'today' | 'week' | 'month' | 'q1' | 'q2') => {
     setPeriodPreset(preset);
-    const now = new Date();
-    const today = now.toISOString().split('T')[0];
+    const today = getTodayIsoDate();
 
     if (preset === 'today') {
       setStartDate(today);
       setEndDate(today);
     } else if (preset === 'week') {
-      const d = new Date();
-      d.setDate(d.getDate() - 6);
-      setStartDate(d.toISOString().split('T')[0]);
+      setStartDate(shiftLocalIsoDate(today, -6));
       setEndDate(today);
     } else if (preset === 'month') {
-      const d = new Date();
-      d.setDate(d.getDate() - 29);
-      setStartDate(d.toISOString().split('T')[0]);
+      setStartDate(shiftLocalIsoDate(today, -29));
       setEndDate(today);
     } else if (preset === 'q1' || preset === 'q2') {
       const qCode: QuinzaineCode = preset === 'q1' ? 'Q1' : 'Q2';
@@ -702,6 +694,7 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
 
   const handleExportExcel = async () => {
     setExporting(true);
+    setActionMessage(null);
     try {
       const { wb, fileName } = buildContractuellesWorkbook({
         pointages: filteredPointages,
@@ -716,9 +709,28 @@ export const ContractuelAdminDashboard: React.FC<ContractuelAdminDashboardProps>
         deductionMode,
         includeUnvalidatedInSerreDetails: includeUnvalidatedInDetails,
       });
-      XLSX.writeFile(wb, fileName);
-    } catch (err: any) {
-      alert(err.message || 'Erreur lors de la génération du fichier Excel.');
+      const rawOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+      const blob = new Blob([rawOut], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.rel = 'noopener';
+      link.target = '_self';
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 30000);
+      setActionMessage({ text: `Export Excel téléchargé : ${fileName}`, isError: false });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Erreur lors de la génération du fichier Excel.';
+      setActionMessage({ text: message, isError: true });
     } finally {
       setExporting(false);
     }

@@ -52,10 +52,9 @@ export function generateWhatsAppRecap(params: {
 
   // 1. Date affichée une seule fois en haut
   lignes.push(`DATE : ${dateFormatee}`);
-  // Ligne vide après la date
   lignes.push('');
 
-  // Présents globaux (uniquement les ouvriers marqués présents)
+  // Présents globaux (uniquement les ouvriers marqués présents — serre non requise)
   const presentPointages = pointages.filter((p) => p.present !== false);
   const pointesNumeros = Array.from(
     new Set(presentPointages.map((p) => p.numero_ouvrier))
@@ -64,24 +63,83 @@ export function generateWhatsAppRecap(params: {
 
   // Ouvriers pointés ID set (présents uniquement)
   const pointesIds = new Set(presentPointages.map((p) => p.ouvrier_id));
-  const pointageByOuvrierId = new Map<string, Pointage>(presentPointages.map((p) => [p.ouvrier_id, p]));
 
-  // Domaines triés dans l'ordre configuré (D2, D3, D5, D1, D4...)
-  const domainesTries = [...domaines].sort((a, b) => a.ordre - b.ordre);
+  // Résolveur de domaine robuste : id exact -> nom / code Dx -> domaine par défaut -> bucket inconnu (jamais exclu)
+  const sortedConfiguredDomaines = [...domaines].sort((a, b) => (a.ordre || 0) - (b.ordre || 0));
+  const configuredById = new Map<string, Domaine>();
+  const configuredByCode = new Map<string, Domaine>();
+  for (const dom of sortedConfiguredDomaines) {
+    configuredById.set(dom.id, dom);
+    const normNom = (dom.nom || '').trim().toUpperCase();
+    if (normNom) configuredByCode.set(normNom, dom);
+    const normIdCode = dom.id.replace(/^dom_/i, '').trim().toUpperCase();
+    if (normIdCode) configuredByCode.set(normIdCode, dom);
+  }
 
-  // Vérifier si plusieurs domaines ont des pointages aujourd'hui
-  const activeDomaines = domainesTries.filter((dom) => {
-    return presentPointages.some((p) => (p.domaine_id || defaultDomaineId) === dom.id);
-  });
+  const resolveDomaine = (rawDomId?: string | null): Domaine => {
+    const cleanRaw = (rawDomId || '').trim();
+    const candidateId = cleanRaw || defaultDomaineId;
 
-  const hasMultipleDomaines = activeDomaines.length > 1;
+    const exact = configuredById.get(candidateId);
+    if (exact) return exact;
+
+    const upperCode = candidateId.replace(/^dom_/i, '').trim().toUpperCase();
+    const byCode = configuredByCode.get(upperCode);
+    if (byCode) return byCode;
+
+    if (!cleanRaw) {
+      const def = configuredById.get(defaultDomaineId) || sortedConfiguredDomaines[0];
+      if (def) return def;
+    }
+
+    return {
+      id: candidateId || 'dom_autre',
+      company_id: sortedConfiguredDomaines[0]?.company_id || '',
+      nom: upperCode || candidateId || 'AUTRE',
+      ordre: 999,
+    };
+  };
+
+  // Grouper les pointages présents par domaine résolu (conserve 100% des domaines D1–D5 et non reconnus)
+  const pointagesByDomaineId = new Map<string, { domaine: Domaine; pointages: Pointage[] }>();
+  for (const dom of sortedConfiguredDomaines) {
+    pointagesByDomaineId.set(dom.id, { domaine: dom, pointages: [] });
+  }
+  for (const ptg of presentPointages) {
+    const resolvedDom = resolveDomaine(ptg.domaine_id);
+    const existingBucket = pointagesByDomaineId.get(resolvedDom.id);
+    if (existingBucket) {
+      existingBucket.pointages.push(ptg);
+    } else {
+      pointagesByDomaineId.set(resolvedDom.id, {
+        domaine: resolvedDom,
+        pointages: [ptg],
+      });
+    }
+  }
+
+  const activeBuckets = Array.from(pointagesByDomaineId.values())
+    .filter((bucket) => bucket.pointages.length > 0)
+    .sort((a, b) => {
+      const ordDiff = (a.domaine.ordre || 999) - (b.domaine.ordre || 999);
+      if (ordDiff !== 0) return ordDiff;
+      return a.domaine.nom.localeCompare(b.domaine.nom, 'fr');
+    });
+
+  // Compter le nombre de pointages/domaines par ouvrier pour router les affectations sans perte en multi-domaine
+  const domainesCountByWorker = new Map<string, Set<string>>();
+  for (const ptg of presentPointages) {
+    const domId = resolveDomaine(ptg.domaine_id).id;
+    const set = domainesCountByWorker.get(ptg.ouvrier_id) || new Set<string>();
+    set.add(domId);
+    domainesCountByWorker.set(ptg.ouvrier_id, set);
+  }
+
+  const hasMultipleDomaines = activeBuckets.length > 1;
 
   if (hasMultipleDomaines) {
-    // Si plusieurs domaines ont des pointages : regrouper par domaine
-    activeDomaines.forEach((domaine, index) => {
-      const pointagesDomaine = presentPointages.filter(
-        (p) => (p.domaine_id || defaultDomaineId) === domaine.id
-      );
+    // Plusieurs domaines actifs (D1–D5 ou autres) : regrouper proprement par domaine sans perdre les doublons multi-domaines
+    activeBuckets.forEach(({ domaine, pointages: pointagesDomaine }, index) => {
       const domOuvrierIds = new Set(pointagesDomaine.map((p) => p.ouvrier_id));
       const domPointesNums = Array.from(
         new Set(pointagesDomaine.map((p) => p.numero_ouvrier))
@@ -93,26 +151,25 @@ export function generateWhatsAppRecap(params: {
         lignes.push('');
       }
 
-      // Titre *DOMAINE Dx*
       const cleanDomNom = domaine.nom.trim().toUpperCase();
       const domHeader = cleanDomNom.startsWith('DOMAINE')
         ? `*${cleanDomNom}*`
         : `*DOMAINE ${cleanDomNom}*`;
       lignes.push(domHeader);
 
-      // POINTAGE MATIN (N) : 1 - 3 - 5
       lignes.push(
         `POINTAGE MATIN (${domPointesNums.length}) : ${domPointesNums.join(' - ')}`
       );
       lignes.push('');
 
-      // Tâches dans ce domaine
       const taskLinesDom: string[] = [];
       taches.forEach((tache) => {
-        // Chercher dans affectations (ou pointage.tache_id pour rétrocompatibilité)
-        const affs = affectations.filter(
-          (a) => a.tache_id === tache.id && domOuvrierIds.has(a.ouvrier_id)
-        );
+        const affs = affectations.filter((a) => {
+          if (a.tache_id !== tache.id || !domOuvrierIds.has(a.ouvrier_id)) return false;
+          const workerDomCount = domainesCountByWorker.get(a.ouvrier_id)?.size || 1;
+          if (workerDomCount <= 1 && !a.domaine_id) return true;
+          return resolveDomaine(a.domaine_id || defaultDomaineId).id === domaine.id;
+        });
         const legacyPtgs = pointagesDomaine.filter((p) => p.tache_id === tache.id);
 
         const nums = Array.from(
@@ -131,18 +188,16 @@ export function generateWhatsAppRecap(params: {
       }
     });
   } else {
-    // UN SEUL DOMAINE (OU AUCUN) : pas de titre de domaine
-    // Ligne "POINTAGE MATIN (N) : " suivie de TOUS les numéros séparés par " - "
+    // UN SEUL DOMAINE ACTIF (y compris domaine autre ou sans serre) : pas de titre de domaine
     lignes.push(`POINTAGE MATIN (${totalPointes}) : ${pointesNumeros.join(' - ')}`);
-    // Ligne vide après le bloc POINTAGE MATIN
     lignes.push('');
 
-    // Une ligne par tâche ayant au moins un ouvrier affecté aujourd'hui
     const taskLines: string[] = [];
     taches.forEach((tache) => {
-      // Trouver tous les ouvriers affectés à cette tâche aujourd'hui
-      const affs = affectations.filter((a) => a.tache_id === tache.id);
-      const legacyPtgs = pointages.filter((p) => p.tache_id === tache.id);
+      const affs = affectations.filter(
+        (a) => a.tache_id === tache.id && pointesIds.has(a.ouvrier_id)
+      );
+      const legacyPtgs = presentPointages.filter((p) => p.tache_id === tache.id);
 
       const nums = Array.from(
         new Set([...affs.map((a) => a.numero_ouvrier), ...legacyPtgs.map((p) => p.numero_ouvrier)])
@@ -156,7 +211,6 @@ export function generateWhatsAppRecap(params: {
     });
 
     if (taskLines.length > 0) {
-      // Une ligne VIDE entre chaque tâche
       lignes.push(taskLines.join('\n\n'));
     }
   }
@@ -167,22 +221,34 @@ export function generateWhatsAppRecap(params: {
   const totalAbsents = absentsNumeros.length;
 
   if (totalAbsents > 0) {
-    // Une ligne VIDE entre la dernière tâche et la ligne ABSENCE
     lignes.push('');
     lignes.push(`ABSENCE (${totalAbsents}) : ${absentsNumeros.join('.')}`);
   }
 
-  // Présents sans tâche : présents qui n'ont AUCUNE affectation aujourd'hui
-  const assignedWorkerIds = new Set<string>();
-  affectations.forEach((a) => assignedWorkerIds.add(a.ouvrier_id));
-  pointages.forEach((p) => {
-    if (p.tache_id) assignedWorkerIds.add(p.ouvrier_id);
+  // Présents sans tâche : suivi par paire (ouvrier_id, domaine_id) pour préserver le multi-domaine
+  const assignedKeys = new Set<string>();
+  affectations.forEach((a) => {
+    const workerDoms = domainesCountByWorker.get(a.ouvrier_id);
+    if (!a.domaine_id && workerDoms && workerDoms.size === 1) {
+      const onlyDom = Array.from(workerDoms)[0];
+      assignedKeys.add(`${a.ouvrier_id}::${onlyDom}`);
+    } else {
+      assignedKeys.add(`${a.ouvrier_id}::${resolveDomaine(a.domaine_id).id}`);
+    }
+  });
+  presentPointages.forEach((p) => {
+    if (p.tache_id) {
+      assignedKeys.add(`${p.ouvrier_id}::${resolveDomaine(p.domaine_id).id}`);
+    }
   });
 
-  const sansTacheNumeros = presentPointages
-    .filter((p) => !assignedWorkerIds.has(p.ouvrier_id))
-    .map((p) => p.numero_ouvrier)
-    .sort((a, b) => a - b);
+  const sansTacheNumeros = Array.from(
+    new Set(
+      presentPointages
+        .filter((p) => !assignedKeys.has(`${p.ouvrier_id}::${resolveDomaine(p.domaine_id).id}`))
+        .map((p) => p.numero_ouvrier)
+    )
+  ).sort((a, b) => a - b);
 
   if (sansTacheNumeros.length > 0) {
     lignes.push('');
@@ -191,7 +257,7 @@ export function generateWhatsAppRecap(params: {
     );
   }
 
-  // Heures supplémentaires / Tâches supplémentaires (placée après la ligne ABSENCE)
+  // Heures supplémentaires / Tâches supplémentaires
   const suppWorkerNums = Array.from(
     new Set(heuresSupp.map((h) => h.numero_ouvrier))
   ).sort((a, b) => a - b);
@@ -220,7 +286,6 @@ export function generateWhatsAppRecap(params: {
   }
 
   // 4. RÉCAPITULATIF FINANCIER — POINTAGE MATIN D1–D5
-  // Calcul automatique des montants selon le barème officiel
   const finResult = calculerPointageFinancierMatin({
     pointages,
     affectations,

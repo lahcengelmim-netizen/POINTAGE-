@@ -3,6 +3,7 @@ import { PlusCircle, Plus, X, CheckCircle2, AlertCircle, Calendar, Search, Packa
 import { StockProduit, StockProduitSynthese } from '../../types';
 import { addEntreeBatch, generateIdempotencyKey } from '../../services/stockService';
 import { StockProProduitModal } from './StockProProduitModal';
+import { getTodayIsoDate } from '../../utils/dateUtils';
 
 interface StockProEntreeModalProps {
   isOpen: boolean;
@@ -58,7 +59,7 @@ export const StockProEntreeModal: React.FC<StockProEntreeModalProps> = ({
   const [selectedItems, setSelectedItems] = useState<SelectedEntreeItem[]>([]);
 
   // Formulaire d'informations communes (conservé 100% intact)
-  const [dateInput, setDateInput] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [dateInput, setDateInput] = useState<string>(() => getTodayIsoDate());
   const [tiersInput, setTiersInput] = useState<string>('');
   const [refDocInput, setRefDocInput] = useState<string>('');
   const [motifInput, setMotifInput] = useState<string>('Livraison / Approvisionnement');

@@ -29,14 +29,20 @@ import { ContractuellesModule } from './components/Contractuelles/Contractuelles
 import { CaporalContractuelWorkspace } from './components/CaporalContractuel/CaporalContractuelWorkspace';
 import { ExportPaiementView } from './components/ExportPaiementView';
 import { useUser } from './context/UserContext';
-import { syncBidirectionalAll } from './services/globalSyncService';
+import { getPermittedSyncScope, syncBidirectionalAll } from './services/globalSyncService';
+import { subscribeCoreRealtime } from './services/supabaseSync';
 import {
   getSyncStatusSnapshot,
   subscribeToSyncStatus,
   SyncStatusSnapshot,
 } from './services/syncOutbox';
 import { SyncStatusModal } from './components/SyncStatusModal';
-import { HelpCircle, AlertTriangle, ShieldAlert, Database } from 'lucide-react';
+import {
+  activatePwaUpdateNow,
+  dismissPwaUpdateBanner,
+  subscribeToPwaUpdate,
+} from './utils/pwaUpdateManager';
+import { HelpCircle, AlertTriangle, ShieldAlert, Database, RefreshCw } from 'lucide-react';
 
 export default function App() {
   const {
@@ -85,10 +91,13 @@ export default function App() {
     gazoilStatus,
     gazoilMouvements,
     setStockInitialGazoil,
+    setSeuilAlerteGazoil,
     addGazoilMouvement,
+    updateGazoilMouvement,
     deleteGazoilMouvement,
     lancerCommandeGazoil,
     cloturerCommandeGazoil,
+    refreshGazoilLocal,
     // Quota Stockage
     storageQuotaError,
     clearStorageQuotaError,
@@ -142,6 +151,8 @@ export default function App() {
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
   const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
   const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>(() => getSyncStatusSnapshot());
+  const [pwaUpdateReady, setPwaUpdateReady] = useState<boolean>(false);
+  const [isApplyingPwaUpdate, setIsApplyingPwaUpdate] = useState<boolean>(false);
   const [adminRecolteSubMode, setAdminRecolteSubMode] = useState<'dashboard' | 'saisie'>('dashboard');
 
   // RÈGLE D'AUTORISATION STRICTE :
@@ -171,6 +182,13 @@ export default function App() {
     });
   }, []);
 
+  // Activation contrôlée des mises à jour PWA (sans effacer localStorage / IndexedDB)
+  useEffect(() => {
+    return subscribeToPwaUpdate((ready) => {
+      setPwaUpdateReady(ready);
+    });
+  }, []);
+
   const handleManualSync = async (force = true) => {
     if (!user || !currentCompany?.id) return;
     try {
@@ -185,17 +203,18 @@ export default function App() {
     }
   };
 
-  // Synchronisation bidirectionnelle globale (session, reconnexion réseau, retour premier plan, intervalle)
+  // Synchronisation bidirectionnelle globale (session, reconnexion réseau, retour premier plan, temps réel)
   // Respecte strictement le cloisonnement company_id et les permissions par rôle (Admin / Caporal / Contractuelles / Lecteur).
   useEffect(() => {
     if (!user || !currentCompany?.id) return;
 
-    const triggerGlobalSync = () => {
+    const triggerGlobalSync = (skipAdminBackfill = false) => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       syncBidirectionalAll({
         companyId: currentCompany.id,
         user: activeUser,
         dateIso: selectedDate,
+        skipAdminBackfill,
       }).catch((err) => {
         console.warn('[App] Erreur synchronisation globale:', err);
       });
@@ -203,19 +222,40 @@ export default function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        triggerGlobalSync();
+        triggerGlobalSync(true);
       }
     };
 
-    triggerGlobalSync();
-    window.addEventListener('online', triggerGlobalSync);
+    const handleOnline = () => triggerGlobalSync(true);
+    const handleFocus = () => triggerGlobalSync(true);
+
+    // Synchro complète au montage / changement de date ou compte
+    triggerGlobalSync(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
-    const intervalId = window.setInterval(triggerGlobalSync, 5 * 60 * 1000);
+    const intervalId = window.setInterval(() => triggerGlobalSync(true), 2 * 60 * 1000);
+
+    // Temps réel Supabase (PC -> Téléphone en ~1 seconde) pour les tables Pointage & Référentiels
+    const scope = getPermittedSyncScope(activeUser);
+    let realtimeTimer: number | null = null;
+    const unsubscribeCoreRealtime = scope.allowedCoreTables.has('pointages')
+      ? subscribeCoreRealtime(currentCompany.id, () => {
+          if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+          realtimeTimer = window.setTimeout(() => {
+            realtimeTimer = null;
+            triggerGlobalSync(true);
+          }, 700);
+        })
+      : () => {};
 
     return () => {
-      window.removeEventListener('online', triggerGlobalSync);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.clearInterval(intervalId);
+      if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+      unsubscribeCoreRealtime();
     };
   }, [user?.id, currentCompany?.id, activeUser.role, activeUser.module_attribue, activeUser.username, selectedDate]);
 
@@ -286,6 +326,42 @@ export default function App() {
 
         {/* Barre de statistiques : visible uniquement pour l'administrateur */}
         {!isAnyCaporal && <StatsBar stats={stats} />}
+
+        {/* Bannière d'activation contrôlée de mise à jour PWA (zéro perte de données locales) */}
+        {pwaUpdateReady && (
+          <div className="mx-3 mt-2 p-2.5 bg-emerald-900 text-white rounded-2xl shadow-md border border-emerald-700 flex items-center justify-between gap-2 text-xs">
+            <div className="min-w-0">
+              <div className="font-black flex items-center gap-1.5">
+                <RefreshCw className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                <span>Nouvelle version disponible</span>
+              </div>
+              <div className="text-[10px] text-emerald-100 mt-0.5">
+                Vos données locales et pointages en attente restent intacts.
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={isApplyingPwaUpdate}
+                onClick={() => {
+                  setIsApplyingPwaUpdate(true);
+                  void activatePwaUpdateNow();
+                }}
+                className="bg-amber-400 hover:bg-amber-300 text-slate-950 font-black px-2.5 py-1.5 rounded-xl text-[11px] cursor-pointer disabled:opacity-60"
+              >
+                {isApplyingPwaUpdate ? 'Mise à jour...' : 'Mettre à jour'}
+              </button>
+              <button
+                type="button"
+                onClick={() => dismissPwaUpdateBanner()}
+                className="text-emerald-200 hover:text-white px-1.5 py-1 text-xs font-bold cursor-pointer"
+                title="Plus tard"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Alerte Quota Stockage si la mémoire locale du navigateur est saturée */}
         {storageQuotaError && (
@@ -488,6 +564,7 @@ export default function App() {
                 defaultDomaineId={defaultDomaineId}
                 checkWorkerByNumber={checkWorkerByNumber}
                 onPointWorker={pointWorker}
+                onRetrySync={() => handleManualSync(true)}
                 onAssignWorkerToTask={assignWorkerToTask}
                 onUpdateAffectation={updateAffectation}
                 onRemoveAffectation={removeAffectation}
@@ -502,6 +579,9 @@ export default function App() {
                 onNavigateGestion={() => setActiveScreen('gestion')}
                 pointageFinancier={pointageFinancier}
                 isReadOnly={isReadOnly}
+                pendingPointageCount={syncSnapshot.pendingByQueue?.pointage || 0}
+                isSyncing={syncSnapshot.isSyncing}
+                lastSyncAt={syncSnapshot.lastSuccessfulSyncAt}
               />
             )
           )}
@@ -681,10 +761,14 @@ export default function App() {
                 gazoilStatus={gazoilStatus}
                 mouvements={gazoilMouvements}
                 onSetStockInitial={setStockInitialGazoil}
+                onSetSeuilAlerte={setSeuilAlerteGazoil}
                 onAddMouvement={addGazoilMouvement}
+                onUpdateMouvement={updateGazoilMouvement}
                 onDeleteMouvement={deleteGazoilMouvement}
                 onLancerCommande={lancerCommandeGazoil}
                 onCloturerCommande={cloturerCommandeGazoil}
+                onRefreshLocal={refreshGazoilLocal}
+                pendingGazoilCount={syncSnapshot.pendingByQueue?.gazoil || 0}
                 onOpenGestion={() => setActiveScreen('gestion')}
                 isReadOnly={isReadOnly}
               />
@@ -707,6 +791,10 @@ export default function App() {
                 totalSupp={heuresSupplementaires.length}
                 pointageFinancier={pointageFinancier}
                 pointesDetails={pointesDetails}
+                pendingPointageCount={syncSnapshot.pendingByQueue?.pointage || 0}
+                isSyncing={syncSnapshot.isSyncing}
+                lastSyncAt={syncSnapshot.lastSuccessfulSyncAt}
+                onRefreshSync={() => handleManualSync(true)}
               />
             )
           )}

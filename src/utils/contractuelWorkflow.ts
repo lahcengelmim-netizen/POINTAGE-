@@ -25,6 +25,7 @@ import {
   computePerSerreDetailedBreakdown,
   computeRoulementQuinzaineSummary,
 } from './contractuelRoulementEngine';
+import { getTodayIsoDate } from './dateUtils';
 
 export function roundAmount(value: number): number {
   const num = Number(value);
@@ -218,7 +219,7 @@ export function buildContractuellesWorkbook(params: {
     deductionMode = 'DEDUCTION_BASE_QUINZAINE',
     includeUnvalidatedInSerreDetails = false,
   } = params;
-  const dateFormatted = date || new Date().toISOString().slice(0, 10);
+  const dateFormatted = date || getTodayIsoDate();
 
   const totalOuvriers = allOuvriers.length;
   const presentsCount = pointages.filter((p) => p.present).length;

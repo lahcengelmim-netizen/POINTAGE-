@@ -335,6 +335,16 @@ export function hasPendingOutboxEntity(
   return ops.some(op => op.table === table && op.entityId === entityId);
 }
 
+export function getOutboxOpForEntity(
+  queueKey: string,
+  table: string,
+  entityId: string
+): OutboxOp | undefined {
+  if (!entityId) return undefined;
+  const ops = getOutboxOps(queueKey);
+  return ops.find(op => op.table === table && op.entityId === entityId);
+}
+
 export function getPendingOutboxIdsForTable(queueKey: string, table: string): Set<string> {
   const ops = getOutboxOps(queueKey);
   const ids = new Set<string>();
@@ -731,7 +741,11 @@ export type SyncErrorCode =
   | 'FK_VIOLATION_23503'
   | 'DUPLICATE_23505'
   | 'RLS_FORBIDDEN_42501'
+  | 'COLUMN_NOT_FOUND_42703'
+  | 'ON_CONFLICT_42P10'
   | 'AUTH_EXPIRED_401'
+  | 'SESSION_MISSING'
+  | 'SUPABASE_UNCONFIGURED'
   | 'NETWORK_ERROR'
   | 'MISSING_COMPANY_ID'
   | 'INVALID_ID'
@@ -796,7 +810,7 @@ export function classifySyncError(
   error: any,
   context?: { module?: string; table?: string; entityId?: string; retryCount?: number }
 ): SyncErrorDetail {
-  const pgCode = String(error?.code || '').trim();
+  const pgCode = String(error?.code || '').trim().toUpperCase();
   const status = Number(error?.status || error?.statusCode || 0);
   const rawMessage = String(error?.message || error?.error || error || 'Erreur inconnue').trim();
   const details = String(error?.details || '').trim();
@@ -807,7 +821,7 @@ export function classifySyncError(
 
   if (pgCode === '23503' || combined.includes('foreign key constraint') || combined.includes('23503')) {
     code = 'FK_VIOLATION_23503';
-    message = `Contrainte FK (23503) sur ${context?.table || context?.module || 'table'} : enregistrement parent absent.`;
+    message = `Contrainte FK (23503) sur ${context?.table || context?.module || 'table'} : enregistrement parent absent${details ? ` (${details})` : ''}.`;
   } else if (
     pgCode === '23505' ||
     combined.includes('duplicate key') ||
@@ -826,6 +840,39 @@ export function classifySyncError(
   ) {
     code = 'RLS_FORBIDDEN_42501';
     message = `Permission / RLS refusée (42501) sur ${context?.table || context?.module || 'table'} : ${rawMessage}`;
+  } else if (
+    pgCode === '42703' ||
+    pgCode === 'PGRST204' ||
+    combined.includes('42703') ||
+    combined.includes('pgrst204') ||
+    combined.includes('could not find the') ||
+    (combined.includes('column') && combined.includes('does not exist'))
+  ) {
+    code = 'COLUMN_NOT_FOUND_42703';
+    message = `Colonne inexistante (42703) sur ${context?.table || context?.module || 'table'} : ${rawMessage}`;
+  } else if (
+    pgCode === '42P10' ||
+    combined.includes('42p10') ||
+    combined.includes('no unique or exclusion constraint matching') ||
+    combined.includes('on conflict')
+  ) {
+    code = 'ON_CONFLICT_42P10';
+    message = `Conflit de contrainte UPSERT (42P10) sur ${context?.table || context?.module || 'table'} : ${rawMessage}`;
+  } else if (
+    pgCode === 'SUPABASE_UNCONFIGURED' ||
+    combined.includes('supabase non configur') ||
+    combined.includes('configuration supabase')
+  ) {
+    code = 'SUPABASE_UNCONFIGURED';
+    message = `Configuration Supabase absente : ${rawMessage}`;
+  } else if (
+    pgCode === 'SESSION_MISSING' ||
+    combined.includes('session absente') ||
+    combined.includes('aucune session') ||
+    combined.includes('session requise')
+  ) {
+    code = 'SESSION_MISSING';
+    message = `Session Supabase absente ou non connectée : ${rawMessage}`;
   } else if (
     status === 401 ||
     combined.includes('jwt') ||

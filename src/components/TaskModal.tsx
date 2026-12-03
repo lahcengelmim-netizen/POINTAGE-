@@ -23,7 +23,10 @@ interface TaskModalProps {
     serreId?: string | null,
     serreNom?: string | null,
     options?: { keepOpen?: boolean }
-  ) => { success: boolean; error?: string } | void;
+  ) =>
+    | { success: boolean; error?: string }
+    | void
+    | Promise<{ success: boolean; error?: string } | void>;
   onRemoveAffectation?: (affectationId: string) => void;
   onCancelPointage?: () => void;
   onClose?: () => void;
@@ -97,10 +100,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const canSaveTask = Boolean(selectedTaskId);
 
-  const handleSave = (keepOpen: boolean) => {
+  const handleSave = async (keepOpen: boolean) => {
     if (!selectedTaskId) return;
 
-    const res = onSelectTask(
+    const res = await onSelectTask(
       selectedTaskId,
       selectedDomaineId,
       null,

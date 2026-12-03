@@ -96,6 +96,64 @@ function isBlockedSerre23Payload(tableName: string, data: any): boolean {
   );
 }
 
+function cleanNullableText(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function cleanNullableNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+export const POINTAGES_DB_COLUMNS = [
+  'id',
+  'company_id',
+  'ouvrier_id',
+  'numero_ouvrier',
+  'date',
+  'present',
+  'tache_id',
+  'domaine_id',
+  'serre_id',
+  'serre_nom',
+  'heure',
+  'timestamp',
+  'prix',
+  'tarif_excep',
+  'remuneration',
+  'created_by_id',
+  'created_by_nom',
+  'created_by_role',
+  'source_role',
+  'updated_at',
+] as const;
+
+export const AFFECTATIONS_DB_COLUMNS = [
+  'id',
+  'company_id',
+  'ouvrier_id',
+  'numero_ouvrier',
+  'tache_id',
+  'domaine_id',
+  'serre_id',
+  'serre_nom',
+  'serres_ids',
+  'serres_noms',
+  'prix',
+  'tarif_excep',
+  'remuneration',
+  'created_by_id',
+  'created_by_nom',
+  'created_by_role',
+  'source_role',
+  'date',
+  'timestamp',
+  'updated_at',
+] as const;
+
 export function normalizePayloadForSupabase(tableName: string, rawData: any): any {
   if (!rawData || typeof rawData !== 'object') return rawData;
   const data = { ...rawData };
@@ -114,8 +172,86 @@ export function normalizePayloadForSupabase(tableName: string, rawData: any): an
     delete data.updatedAt;
   }
 
+  if (tableName === 'pointages') {
+    const rawTs = Number(data.timestamp);
+    return {
+      id: String(data.id || '').trim(),
+      company_id: cleanNullableText(data.company_id),
+      ouvrier_id: cleanNullableText(data.ouvrier_id),
+      numero_ouvrier: Math.trunc(Number(data.numero_ouvrier || 0)) || 0,
+      date: String(data.date || '').trim(),
+      present: data.present !== false,
+      tache_id: cleanNullableText(data.tache_id),
+      domaine_id: cleanNullableText(data.domaine_id),
+      serre_id: cleanNullableText(data.serre_id),
+      serre_nom: cleanNullableText(data.serre_nom),
+      heure: cleanNullableText(data.heure) || '07:00:00',
+      timestamp: Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now(),
+      prix: cleanNullableNumber(data.prix),
+      tarif_excep: cleanNullableNumber(data.tarif_excep),
+      remuneration: cleanNullableNumber(data.remuneration),
+      created_by_id: cleanNullableText(data.created_by_id),
+      created_by_nom: cleanNullableText(data.created_by_nom),
+      created_by_role: cleanNullableText(data.created_by_role),
+      source_role: cleanNullableText(data.source_role),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
+    };
+  }
+
   if (tableName === 'affectations') {
-    return data;
+    const rawTs = Number(data.timestamp);
+    return {
+      id: String(data.id || '').trim(),
+      company_id: cleanNullableText(data.company_id),
+      ouvrier_id: cleanNullableText(data.ouvrier_id),
+      numero_ouvrier: Math.trunc(Number(data.numero_ouvrier || 0)) || 0,
+      tache_id: cleanNullableText(data.tache_id),
+      domaine_id: cleanNullableText(data.domaine_id),
+      serre_id: cleanNullableText(data.serre_id),
+      serre_nom: cleanNullableText(data.serre_nom),
+      serres_ids: Array.isArray(data.serres_ids) ? data.serres_ids : [],
+      serres_noms: Array.isArray(data.serres_noms) ? data.serres_noms : [],
+      prix: cleanNullableNumber(data.prix),
+      tarif_excep: cleanNullableNumber(data.tarif_excep),
+      remuneration: cleanNullableNumber(data.remuneration),
+      created_by_id: cleanNullableText(data.created_by_id),
+      created_by_nom: cleanNullableText(data.created_by_nom),
+      created_by_role: cleanNullableText(data.created_by_role),
+      source_role: cleanNullableText(data.source_role),
+      date: String(data.date || '').trim(),
+      timestamp: Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now(),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
+    };
+  }
+
+  if (tableName === 'ouvriers') {
+    return {
+      id: String(data.id || '').trim(),
+      company_id: cleanNullableText(data.company_id),
+      numero: Math.trunc(Number(data.numero || 0)) || 0,
+      nom: String(data.nom || '').trim(),
+      actif: data.actif !== false,
+      telephone: cleanNullableText(data.telephone),
+      notes: cleanNullableText(data.notes),
+      created_at: cleanNullableText(data.created_at) || new Date().toISOString(),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
+    };
+  }
+
+  if (tableName === 'taches') {
+    return {
+      id: String(data.id || '').trim(),
+      company_id: cleanNullableText(data.company_id),
+      code: cleanNullableText(data.code),
+      nom: String(data.nom || '').trim(),
+      actif: data.actif !== false,
+      couleur: cleanNullableText(data.couleur),
+      domaine_id: cleanNullableText(data.domaine_id),
+      description: cleanNullableText(data.description),
+      ouvriers_autorises: data.ouvriers_autorises ?? 'tous',
+      created_at: cleanNullableText(data.created_at) || new Date().toISOString(),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
+    };
   }
 
   if (tableName === 'recolte_entries') {
@@ -243,24 +379,119 @@ function extractUnknownColumnName(error: any): string | null {
   return null;
 }
 
+// Colonnes optionnelles ajoutées par les migrations additives (01_schema_core_and_referentiels.sql)
+// Les colonnes socles (id, company_id, ouvrier_id, numero_ouvrier, date, present, heure, timestamp)
+// ne sont JAMAIS supprimées silencieusement.
+const OPTIONAL_MIGRATED_COLUMNS_BY_TABLE: Record<string, Set<string>> = {
+  pointages: new Set([
+    'serre_id',
+    'serre_nom',
+    'prix',
+    'tarif_excep',
+    'remuneration',
+    'created_by_id',
+    'created_by_nom',
+    'created_by_role',
+    'source_role',
+    'updated_at',
+  ]),
+  affectations: new Set([
+    'domaine_id',
+    'serre_id',
+    'serre_nom',
+    'serres_ids',
+    'serres_noms',
+    'prix',
+    'tarif_excep',
+    'remuneration',
+    'created_by_id',
+    'created_by_nom',
+    'created_by_role',
+    'source_role',
+    'updated_at',
+  ]),
+  ouvriers: new Set(['notes', 'updated_at']),
+  taches: new Set(['domaine_id', 'description', 'updated_at']),
+  serres: new Set(['domaine_id', 'updated_at']),
+  domaines: new Set(['updated_at']),
+  companies: new Set(['ville', 'updated_at']),
+  tache_serres: new Set(['updated_at']),
+};
+
+const detectedUnsupportedOptionalCols = new Map<string, Set<string>>();
+
+export function resetSchemaColumnFallbackCacheForTests(): void {
+  detectedUnsupportedOptionalCols.clear();
+}
+
+function getKnownUnsupportedOptionalCols(tableName: string): Set<string> {
+  return detectedUnsupportedOptionalCols.get(tableName) || new Set<string>();
+}
+
+function recordUnsupportedOptionalCol(tableName: string, colName: string): void {
+  let set = detectedUnsupportedOptionalCols.get(tableName);
+  if (!set) {
+    set = new Set<string>();
+    detectedUnsupportedOptionalCols.set(tableName, set);
+  }
+  set.add(colName);
+}
+
 export async function upsertWithColumnFallback(
   client: any,
   tableName: string,
   payload: Record<string, any>,
   onConflict: string = 'id'
-): Promise<{ error: any | null }> {
+): Promise<{ error: any | null; strippedOptionalColumns?: string[] }> {
   const currentPayload = { ...payload };
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const res = await client.from(tableName).upsert(currentPayload, { onConflict });
-    if (!res?.error) return { error: null };
-    const unknownCol = extractUnknownColumnName(res.error);
-    if (unknownCol && unknownCol in currentPayload) {
-      delete currentPayload[unknownCol];
-      continue;
+  const strippedOptionalColumns: string[] = [];
+
+  for (const col of getKnownUnsupportedOptionalCols(tableName)) {
+    if (col in currentPayload) {
+      delete currentPayload[col];
+      strippedOptionalColumns.push(col);
     }
+  }
+
+  const allowedOptional = OPTIONAL_MIGRATED_COLUMNS_BY_TABLE[tableName];
+  const remainingOptionalCount = allowedOptional
+    ? Object.keys(currentPayload).filter((k) => allowedOptional.has(k)).length
+    : 0;
+  const maxAttempts = 1 + remainingOptionalCount;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const res = await client.from(tableName).upsert(currentPayload, { onConflict });
+    if (!res?.error) {
+      return {
+        error: null,
+        strippedOptionalColumns: strippedOptionalColumns.length > 0 ? strippedOptionalColumns : undefined,
+      };
+    }
+
+    const pgCode = String(res.error?.code || '').toUpperCase();
+    const isMissingColumnError =
+      pgCode === '42703' ||
+      pgCode === 'PGRST204' ||
+      Boolean(extractUnknownColumnName(res.error));
+
+    if (isMissingColumnError) {
+      const unknownCol = extractUnknownColumnName(res.error);
+      if (
+        unknownCol &&
+        allowedOptional?.has(unknownCol) &&
+        unknownCol in currentPayload
+      ) {
+        recordUnsupportedOptionalCol(tableName, unknownCol);
+        delete currentPayload[unknownCol];
+        strippedOptionalColumns.push(unknownCol);
+        continue;
+      }
+    }
+
     return { error: res.error };
   }
-  return { error: new Error(`Échec upsert ${tableName} après repli colonnes`) };
+
+  return { error: new Error(`Échec upsert ${tableName} : colonnes optionnelles non compatibles (42703)`) };
 }
 
 async function syncTacheSerreConfigOp(client: any, op: OutboxOp): Promise<void> {
@@ -324,6 +555,9 @@ export async function fetchAllFromSupabase(
     }
     if (filters?.orderCol) {
       query = query.order(filters.orderCol, { ascending: filters.ascending ?? true });
+    } else if (tableName !== 'gazoil_config' && typeof query.order === 'function') {
+      // Ordre déterministe indispensable avec .range() pour éviter de sauter/dupliquer des lignes > 1000
+      query = query.order('id', { ascending: true });
     }
     if (typeof query.range === 'function') {
       query = query.range(from, from + pageSize - 1);
@@ -459,25 +693,78 @@ export function sortOutboxOpsByFkOrder(ops: OutboxOp[]): OutboxOp[] {
   });
 }
 
+function findVerifiedLocalParentWorker(
+  companyId: string | undefined,
+  ouvrierId: string | undefined
+): any | null {
+  if (!companyId || !ouvrierId) return null;
+  const localOuvriers = safeReadJson<any[]>(STORAGE_KEYS.OUVRIERS, []);
+  if (!Array.isArray(localOuvriers)) return null;
+  const found = localOuvriers.find(
+    (o) => o && o.id === ouvrierId && o.company_id === companyId
+  );
+  if (!found) return null;
+  // Règle stricte : ne jamais créer un ouvrier provisoire dans Supabase sans identité vérifiée
+  if (isProvisionalDefaultOuvrier(found)) return null;
+  if (!String(found.nom || '').trim() || !(Number(found.numero) > 0)) return null;
+  if (found.actif === false) return null;
+  return found;
+}
+
 async function processTypedOutboxQueue(
   queueKey: string,
   options?: SupabaseSyncOptions
 ): Promise<CorePushResult> {
   const result: CorePushResult = { pushedCount: 0, failedCount: 0, errors: [] };
-  if (!isOnline(options?.ignoreNavigatorOnline)) return result;
+  const rawOps = getOutboxOps(queueKey);
+
+  if (!isOnline(options?.ignoreNavigatorOnline)) {
+    if (rawOps.length > 0) {
+      const classified = classifySyncError(
+        new Error('Hors connexion : synchronisation mise en attente.'),
+        { module: 'core_push' }
+      );
+      result.errors.push({ table: 'network', entityId: '', error: classified.message, classified });
+    }
+    return result;
+  }
+
+  if (!options?.client && !isSupabaseConfigured) {
+    const classified = classifySyncError(
+      { code: 'SUPABASE_UNCONFIGURED', message: 'Configuration Supabase absente (URL ou clé manquante).' },
+      { module: 'core_push' }
+    );
+    if (rawOps.length > 0) {
+      for (const op of rawOps) {
+        markOutboxOpsFailed(queueKey, [op.opId], classified.message);
+      }
+      result.failedCount = rawOps.length;
+    }
+    result.errors.push({ table: 'supabase', entityId: '', error: classified.message, classified });
+    return result;
+  }
 
   const client = options?.client || supabase;
   const okSession = await hasActiveSession(client, options);
-  if (!okSession) return result;
+  if (!okSession) {
+    const classified = classifySyncError(
+      { code: 'SESSION_MISSING', message: 'Session Supabase absente ou expirée.' },
+      { module: 'core_push' }
+    );
+    if (rawOps.length > 0) {
+      for (const op of rawOps) {
+        markOutboxOpsFailed(queueKey, [op.opId], classified.message);
+      }
+      result.failedCount = rawOps.length;
+    }
+    result.errors.push({ table: 'auth', entityId: '', error: classified.message, classified });
+    return result;
+  }
 
-  const rawOps = getOutboxOps(queueKey);
   if (rawOps.length === 0) return result;
 
   // Ordre FK strict : parents (companies/domaines/serres/ouvriers/taches) avant enfants (affectations/pointages...)
   const ops = sortOutboxOpsByFkOrder(rawOps);
-
-  const confirmedIds: string[] = [];
-  const failedIds: string[] = [];
 
   for (const op of ops) {
     const tableName = TABLE_MAP[op.table] || op.table;
@@ -488,14 +775,14 @@ async function processTypedOutboxQueue(
       continue;
     }
     if (isBlockedSerre23Payload(tableName, op.data)) {
-      confirmedIds.push(op.opId);
+      dequeueOutboxOpsById(queueKey, [op.opId]);
       continue;
     }
 
     try {
       if (tableName === 'tache_serres' && op.action === 'upsert') {
         await syncTacheSerreConfigOp(client, op);
-        confirmedIds.push(op.opId);
+        dequeueOutboxOpsById(queueKey, [op.opId]);
         result.pushedCount += 1;
         continue;
       }
@@ -507,7 +794,7 @@ async function processTypedOutboxQueue(
         }
         const { error } = await delQuery;
         if (error) throw error;
-        confirmedIds.push(op.opId);
+        dequeueOutboxOpsById(queueKey, [op.opId]);
         result.pushedCount += 1;
       } else if (op.data) {
         const normalized = normalizePayloadForSupabase(tableName, op.data);
@@ -518,9 +805,34 @@ async function processTypedOutboxQueue(
           normalized.company_id = op.companyId;
         }
         const conflictCol = tableName === 'gazoil_config' ? 'company_id' : 'id';
-        const { error } = await upsertWithColumnFallback(client, tableName, normalized, conflictCol);
+        let { error } = await upsertWithColumnFallback(client, tableName, normalized, conflictCol);
+
+        // Si violation FK (23503) sur ouvrier_id pour pointages/affectations :
+        // Ne synchroniser l'ouvrier parent QUE s'il est vérifié, non provisoire, et autorisé par le rôle.
+        if (
+          error &&
+          (String(error?.code || '') === '23503' || String(error?.message || '').includes('23503')) &&
+          (tableName === 'pointages' || tableName === 'affectations') &&
+          (!options?.allowedTables || options.allowedTables.has('ouvriers')) &&
+          !String(error?.details || error?.message || '').toLowerCase().includes('tache_id')
+        ) {
+          const verifiedWorker = findVerifiedLocalParentWorker(
+            normalized.company_id || op.companyId,
+            normalized.ouvrier_id
+          );
+          if (verifiedWorker) {
+            const workerPayload = normalizePayloadForSupabase('ouvriers', verifiedWorker);
+            const workerUpsert = await upsertWithColumnFallback(client, 'ouvriers', workerPayload, 'id');
+            if (!workerUpsert.error) {
+              const retryRes = await upsertWithColumnFallback(client, tableName, normalized, conflictCol);
+              error = retryRes.error;
+            }
+          }
+        }
+
         if (error) throw error;
-        confirmedIds.push(op.opId);
+        // Défilement atomique immédiat dès confirmation serveur pour ne jamais perdre la progression
+        dequeueOutboxOpsById(queueKey, [op.opId]);
         result.pushedCount += 1;
       }
     } catch (error: any) {
@@ -532,7 +844,6 @@ async function processTypedOutboxQueue(
       });
       const msg = classified.message;
       console.warn(`Sync différée échouée (${tableName}/${op.entityId}) [${classified.code}]:`, msg);
-      failedIds.push(op.opId);
       result.failedCount += 1;
       result.errors.push({
         table: tableName,
@@ -540,12 +851,9 @@ async function processTypedOutboxQueue(
         error: msg,
         classified,
       });
+      // Règle stricte : ne jamais supprimer une opération en échec de la file Outbox
       markOutboxOpsFailed(queueKey, [op.opId], msg);
     }
-  }
-
-  if (confirmedIds.length > 0) {
-    dequeueOutboxOpsById(queueKey, confirmedIds);
   }
 
   return result;
@@ -555,7 +863,18 @@ export async function syncPointageQueueToSupabase(
   options?: SupabaseSyncOptions
 ): Promise<CorePushResult> {
   migrateLegacySyncQueue();
-  return processTypedOutboxQueue(OUTBOX_KEYS.POINTAGE, options);
+  // Garantir l'ordre FK strict : référentiels (ouvriers, tâches, domaines...) avant pointages/affectations
+  const pendingRefs = getOutboxOps(OUTBOX_KEYS.REFERENTIELS);
+  let refRes: CorePushResult = { pushedCount: 0, failedCount: 0, errors: [] };
+  if (pendingRefs.length > 0) {
+    refRes = await processTypedOutboxQueue(OUTBOX_KEYS.REFERENTIELS, options);
+  }
+  const ptgRes = await processTypedOutboxQueue(OUTBOX_KEYS.POINTAGE, options);
+  return {
+    pushedCount: refRes.pushedCount + ptgRes.pushedCount,
+    failedCount: refRes.failedCount + ptgRes.failedCount,
+    errors: [...refRes.errors, ...ptgRes.errors],
+  };
 }
 
 export async function syncReferentielsQueueToSupabase(
@@ -661,124 +980,116 @@ export async function enqueueUnsyncedLocalEntitiesForAdmin(
     }
   };
 
-  // 1. Companies
   const localCompanies = safeReadJson<any[]>(STORAGE_KEYS.COMPANIES, []).filter((c) => c?.id === companyId);
-  if (localCompanies.length > 0 && (!options?.allowedTables || options.allowedTables.has('companies'))) {
-    const compRes = await fetchAllFromSupabase(client, 'companies', { idEquals: companyId });
-    if (!compRes.error && Array.isArray(compRes.data) && !compRes.data.some((c: any) => c.id === companyId)) {
-      if (!alreadyQueuedKeySet.has(`companies::${companyId}`) && !isDeletedTombstone('companies', companyId)) {
-        enqueueOutboxOp(OUTBOX_KEYS.REFERENTIELS, {
-          table: 'companies',
-          entityId: companyId,
-          action: 'upsert',
-          data: localCompanies[0],
-          companyId,
-        });
-        alreadyQueuedKeySet.add(`companies::${companyId}`);
-        result.queuedCount += 1;
-      }
-    }
-  }
-
-  // 2. Domaines & Serres
   const localDomaines = safeReadJson<any[]>(STORAGE_KEYS.DOMAINES, []).filter(
     (d) => d?.id && (!d.company_id || d.company_id === companyId)
   );
-  await enqueueIfMissingRemotely('domaines', OUTBOX_KEYS.REFERENTIELS, localDomaines, (d) => String(d.id));
-
   const localSerres = safeReadJson<any[]>(STORAGE_KEYS.SERRES, []).filter(
     (s) => s?.id && s.company_id === companyId
   );
-  await enqueueIfMissingRemotely('serres', OUTBOX_KEYS.REFERENTIELS, localSerres, (s) => String(s.id));
-
-  // 3. Ouvriers & Tâches réels (exclure démos provisoires)
   const localOuvriers = safeReadJson<any[]>(STORAGE_KEYS.OUVRIERS, []).filter(
     (o) => o?.id && o.company_id === companyId && !isProvisionalDefaultOuvrier(o)
   );
-  await enqueueIfMissingRemotely('ouvriers', OUTBOX_KEYS.REFERENTIELS, localOuvriers, (o) => String(o.id));
-
   const localTaches = safeReadJson<any[]>(STORAGE_KEYS.TACHES, []).filter(
     (t) => t?.id && t.company_id === companyId && !isProvisionalDefaultTache(t)
   );
-  await enqueueIfMissingRemotely('taches', OUTBOX_KEYS.REFERENTIELS, localTaches, (t) => String(t.id));
-
-  // 4. Pointages, Affectations, Ouvrier-Domaine, Tache-Serres
   const localOda = safeReadJson<any[]>(STORAGE_KEYS.OUVRIER_DOMAINES_AFFECTATIONS, []).filter(
     (a) => a?.id && a.company_id === companyId
   );
-  await enqueueIfMissingRemotely('ouvrier_domaine_affectations', OUTBOX_KEYS.POINTAGE, localOda, (a) => String(a.id));
-
   const localTacheSerres = safeReadJson<any[]>(STORAGE_KEYS.TACHE_SERRES, []).filter(
     (ts) => ts?.tache_id && ts?.date && (!ts.company_id || ts.company_id === companyId)
   );
-  if (localTacheSerres.length > 0 && (!options?.allowedTables || options.allowedTables.has('tache_serres'))) {
-    const remoteTsRes = await fetchAllFromSupabase(client, 'tache_serres', { companyId });
-    if (remoteTsRes.error) {
-      result.errors.push({ table: 'tache_serres', error: remoteTsRes.error.message || String(remoteTsRes.error) });
-    } else if (Array.isArray(remoteTsRes.data)) {
-      const remoteTsGroups = new Set(
-        remoteTsRes.data.map((r: any) => `${r.company_id || companyId}__${r.date || ''}__${r.tache_id || ''}`)
-      );
-      for (const cfg of localTacheSerres) {
-        const key = `${cfg.company_id || companyId}__${cfg.date}__${cfg.tache_id}`;
-        if (remoteTsGroups.has(key)) continue;
-        if (alreadyQueuedKeySet.has(`tache_serres::${key}`)) continue;
-        if (isDeletedTombstone('tache_serres', key)) continue;
-        enqueueOutboxOp(OUTBOX_KEYS.POINTAGE, {
-          table: 'tache_serres',
-          entityId: key,
-          action: 'upsert',
-          data: { ...cfg, company_id: cfg.company_id || companyId },
-          companyId,
-        });
-        alreadyQueuedKeySet.add(`tache_serres::${key}`);
-        result.queuedCount += 1;
-      }
-    }
-  }
-
   const localAffectations = safeReadJson<any[]>(STORAGE_KEYS.AFFECTATIONS, []).filter(
     (a) => a?.id && a.company_id === companyId
   );
-  await enqueueIfMissingRemotely('affectations', OUTBOX_KEYS.POINTAGE, localAffectations, (a) => String(a.id));
-
   const localPointages = safeReadJson<any[]>(STORAGE_KEYS.POINTAGES, []).filter(
     (p) => p?.id && p.company_id === companyId
   );
-  await enqueueIfMissingRemotely('pointages', OUTBOX_KEYS.POINTAGE, localPointages, (p) => String(p.id));
-
-  // 4b. Récoltes locales non présentes sur Supabase
   const localRecoltes = safeReadJson<any[]>(STORAGE_KEYS.RECOLTE, []).filter(
     (r) => r?.id && r.company_id === companyId
   );
-  await enqueueIfMissingRemotely('recolte_entries', OUTBOX_KEYS.RECOLTE, localRecoltes, (r) => String(r.id));
-
-  // 5. Gazoil config & mouvements
   const gzConfigMap = safeReadJson<Record<string, any>>(STORAGE_KEYS.GAZOIL_CONFIG, {});
   const gzCfg = gzConfigMap?.[companyId];
-  if (gzCfg && (gzCfg.initialSet || Number(gzCfg.stockInitial || 0) > 0)) {
-    if (!options?.allowedTables || options.allowedTables.has('gazoil_config')) {
-      const remoteGz = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
-      if (!remoteGz.error && Array.isArray(remoteGz.data) && remoteGz.data.length === 0) {
-        if (!alreadyQueuedKeySet.has(`gazoil_config::${companyId}`)) {
-          enqueueOutboxOp(OUTBOX_KEYS.GAZOIL, {
-            table: 'gazoil_config',
-            entityId: companyId,
-            action: 'upsert',
-            data: { ...gzCfg, company_id: companyId },
-            companyId,
-          });
-          alreadyQueuedKeySet.add(`gazoil_config::${companyId}`);
-          result.queuedCount += 1;
-        }
-      }
-    }
-  }
-
   const localGzMvts = safeReadJson<any[]>(STORAGE_KEYS.GAZOIL_MOUVEMENTS, []).filter(
     (m) => m?.id && m.company_id === companyId
   );
-  await enqueueIfMissingRemotely('gazoil_mouvements', OUTBOX_KEYS.GAZOIL, localGzMvts, (m) => String(m.id));
+
+  await Promise.all([
+    (async () => {
+      if (localCompanies.length > 0 && (!options?.allowedTables || options.allowedTables.has('companies'))) {
+        const compRes = await fetchAllFromSupabase(client, 'companies', { idEquals: companyId });
+        if (!compRes.error && Array.isArray(compRes.data) && !compRes.data.some((c: any) => c.id === companyId)) {
+          if (!alreadyQueuedKeySet.has(`companies::${companyId}`) && !isDeletedTombstone('companies', companyId)) {
+            enqueueOutboxOp(OUTBOX_KEYS.REFERENTIELS, {
+              table: 'companies',
+              entityId: companyId,
+              action: 'upsert',
+              data: localCompanies[0],
+              companyId,
+            });
+            alreadyQueuedKeySet.add(`companies::${companyId}`);
+            result.queuedCount += 1;
+          }
+        }
+      }
+    })(),
+    enqueueIfMissingRemotely('domaines', OUTBOX_KEYS.REFERENTIELS, localDomaines, (d) => String(d.id)),
+    enqueueIfMissingRemotely('serres', OUTBOX_KEYS.REFERENTIELS, localSerres, (s) => String(s.id)),
+    enqueueIfMissingRemotely('ouvriers', OUTBOX_KEYS.REFERENTIELS, localOuvriers, (o) => String(o.id)),
+    enqueueIfMissingRemotely('taches', OUTBOX_KEYS.REFERENTIELS, localTaches, (t) => String(t.id)),
+    enqueueIfMissingRemotely('ouvrier_domaine_affectations', OUTBOX_KEYS.POINTAGE, localOda, (a) => String(a.id)),
+    (async () => {
+      if (localTacheSerres.length > 0 && (!options?.allowedTables || options.allowedTables.has('tache_serres'))) {
+        const remoteTsRes = await fetchAllFromSupabase(client, 'tache_serres', { companyId });
+        if (remoteTsRes.error) {
+          result.errors.push({ table: 'tache_serres', error: remoteTsRes.error.message || String(remoteTsRes.error) });
+        } else if (Array.isArray(remoteTsRes.data)) {
+          const remoteTsGroups = new Set(
+            remoteTsRes.data.map((r: any) => `${r.company_id || companyId}__${r.date || ''}__${r.tache_id || ''}`)
+          );
+          for (const cfg of localTacheSerres) {
+            const key = `${cfg.company_id || companyId}__${cfg.date}__${cfg.tache_id}`;
+            if (remoteTsGroups.has(key)) continue;
+            if (alreadyQueuedKeySet.has(`tache_serres::${key}`)) continue;
+            if (isDeletedTombstone('tache_serres', key)) continue;
+            enqueueOutboxOp(OUTBOX_KEYS.POINTAGE, {
+              table: 'tache_serres',
+              entityId: key,
+              action: 'upsert',
+              data: { ...cfg, company_id: cfg.company_id || companyId },
+              companyId,
+            });
+            alreadyQueuedKeySet.add(`tache_serres::${key}`);
+            result.queuedCount += 1;
+          }
+        }
+      }
+    })(),
+    enqueueIfMissingRemotely('affectations', OUTBOX_KEYS.POINTAGE, localAffectations, (a) => String(a.id)),
+    enqueueIfMissingRemotely('pointages', OUTBOX_KEYS.POINTAGE, localPointages, (p) => String(p.id)),
+    enqueueIfMissingRemotely('recolte_entries', OUTBOX_KEYS.RECOLTE, localRecoltes, (r) => String(r.id)),
+    (async () => {
+      if (gzCfg && (gzCfg.initialSet || Number(gzCfg.stockInitial || 0) > 0)) {
+        if (!options?.allowedTables || options.allowedTables.has('gazoil_config')) {
+          const remoteGz = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
+          if (!remoteGz.error && Array.isArray(remoteGz.data) && remoteGz.data.length === 0) {
+            if (!alreadyQueuedKeySet.has(`gazoil_config::${companyId}`)) {
+              enqueueOutboxOp(OUTBOX_KEYS.GAZOIL, {
+                table: 'gazoil_config',
+                entityId: companyId,
+                action: 'upsert',
+                data: { ...gzCfg, company_id: companyId },
+                companyId,
+              });
+              alreadyQueuedKeySet.add(`gazoil_config::${companyId}`);
+              result.queuedCount += 1;
+            }
+          }
+        }
+      }
+    })(),
+    enqueueIfMissingRemotely('gazoil_mouvements', OUTBOX_KEYS.GAZOIL, localGzMvts, (m) => String(m.id)),
+  ]);
 
   return result;
 }
@@ -904,7 +1215,7 @@ export async function pullAllCoreModulesFromSupabase(
 
   // 5. Pointages
   if (isAllowed('pointages')) {
-    const res = await fetchAllFromSupabase(client, 'pointages', { companyId });
+    const res = await fetchAllFromSupabase(client, 'pointages', { companyId, orderCol: 'id', ascending: true });
     if (res.error) {
       pushPullError('pointages', res.error);
     } else if (res.data && res.data.length > 0) {
@@ -915,7 +1226,7 @@ export async function pullAllCoreModulesFromSupabase(
 
   // 6. Affectations
   if (isAllowed('affectations')) {
-    const res = await fetchAllFromSupabase(client, 'affectations', { companyId });
+    const res = await fetchAllFromSupabase(client, 'affectations', { companyId, orderCol: 'id', ascending: true });
     if (res.error) {
       pushPullError('affectations', res.error);
     } else if (res.data && res.data.length > 0) {
@@ -1021,6 +1332,39 @@ export function subscribeContractuelsRealtime(companyId: string, onChange: () =>
       'taches',
     ];
     let channel = supabase.channel(`public:contractuels:${companyId}`);
+    for (const table of tables) {
+      channel = channel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table, filter: `company_id=eq.${companyId}` },
+        () => {
+          onChange();
+        }
+      );
+    }
+    channel.subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribeCoreRealtime(companyId: string, onChange: () => void) {
+  if (!isSupabaseConfigured || !companyId) {
+    return () => {};
+  }
+  try {
+    const tables = [
+      'pointages',
+      'affectations',
+      'tache_serres',
+      'ouvriers',
+      'taches',
+      'domaines',
+      'serres',
+    ];
+    let channel = supabase.channel(`public:core:${companyId}`);
     for (const table of tables) {
       channel = channel.on(
         'postgres_changes',

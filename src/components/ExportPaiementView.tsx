@@ -57,9 +57,11 @@ import {
   PaiementExportSnapshot,
   PaiementHoursOverride,
   PaiementManualAmountOverride,
+  PaiementSnapshotStatus,
   PaiementTariffMode,
   PaiementTariffsConfig,
   RecolteVarietyChoice,
+  normalizePaiementSnapshotStatus,
   buildPaiementRows,
   classifySupabaseLoadErrors,
   computeEffectiveWorkedHours,
@@ -68,6 +70,7 @@ import {
   formatDHDisplay,
   isAdminPaiementAuthorized,
   loadHoursOverridesForDate,
+  loadManualAmountsForDate,
   loadPaiementExportHistory,
   loadPaiementTariffs,
   loadVarietyOverridesForDate,
@@ -76,6 +79,7 @@ import {
   resolvePauseHours,
   roundPaiementAmount,
   saveHoursOverridesForDate,
+  saveManualAmountsForDate,
   saveVarietyOverridesForDate,
   syncLoadPaiementDayOverridesFromSupabase,
   syncLoadPaiementSnapshotsFromSupabase,
@@ -85,6 +89,7 @@ import {
   syncSavePaiementTariffsToSupabase,
   validatePaiementExcelTemplate,
 } from '../utils/paiementExporter';
+import { DEFAULT_PAIEMENT_TEMPLATE_B64 } from '../utils/defaultPaiementTemplateB64';
 
 const DOMAINE_FILTER_OPTIONS = ['ALL', 'D1', 'D2', 'D3', 'D4', 'D5'] as const;
 
@@ -184,7 +189,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   const [templateBuffer, setTemplateBuffer] = useState<Uint8Array | null>(null);
   const [templateStatus, setTemplateStatus] = useState<{
     state: 'loading' | 'ready' | 'missing' | 'invalid';
-    source: 'public' | 'local' | 'none';
+    source: 'public' | 'local' | 'embedded' | 'none';
     message: string;
   }>({
     state: 'loading',
@@ -214,8 +219,9 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   );
   const [manualPaymentAmounts, setManualPaymentAmounts] = useState<
     Record<string, PaiementManualAmountOverride>
-  >({});
+  >(() => loadManualAmountsForDate(companyId, selectedDate));
   const [manualDraftInputs, setManualDraftInputs] = useState<Record<string, string>>({});
+  const [manualValidationErrors, setManualValidationErrors] = useState<Record<string, string>>({});
   const [editingRowKey, setEditingRowKey] = useState<string | null>(null);
   const [editHeureDeb, setEditHeureDeb] = useState<string>('07:00');
   const [editHeureFin, setEditHeureFin] = useState<string>('16:00');
@@ -248,15 +254,57 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [lastExportFile, setLastExportFile] = useState<{
+    filename: string;
+    url: string;
+  } | null>(null);
+  const lastExportUrlRef = useRef<string | null>(null);
 
-  // Charger le modèle Excel original (.xlsx) depuis /templates/ ou localStorage
+  const clearLastExportFile = useCallback(() => {
+    if (lastExportUrlRef.current && typeof URL !== 'undefined') {
+      URL.revokeObjectURL(lastExportUrlRef.current);
+      lastExportUrlRef.current = null;
+    }
+    setLastExportFile(null);
+  }, []);
+
+  const updateLastExportFile = useCallback((buffer?: Uint8Array, filename?: string) => {
+    if (lastExportUrlRef.current && typeof URL !== 'undefined') {
+      URL.revokeObjectURL(lastExportUrlRef.current);
+      lastExportUrlRef.current = null;
+    }
+    if (!buffer || !filename || typeof URL === 'undefined' || typeof Blob === 'undefined') {
+      setLastExportFile(null);
+      return;
+    }
+    const blob = new Blob([buffer as BlobPart], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = URL.createObjectURL(blob);
+    lastExportUrlRef.current = url;
+    setLastExportFile({ filename, url });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (lastExportUrlRef.current && typeof URL !== 'undefined') {
+        URL.revokeObjectURL(lastExportUrlRef.current);
+        lastExportUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Charger le modèle Excel original (.xlsx) depuis /templates/, localStorage ou fallback intégré
   useEffect(() => {
     if (!canView) return;
     let cancelled = false;
 
     const loadTemplate = async () => {
       try {
-        const res = await fetch(PAIEMENT_TEMPLATE_PUBLIC_URL);
+        let res = await fetch(PAIEMENT_TEMPLATE_PUBLIC_URL, { cache: 'no-cache' }).catch(() => null);
+        if (!res || !res.ok) {
+          res = await fetch(PAIEMENT_TEMPLATE_PUBLIC_URL);
+        }
         if (res.ok) {
           const ab = await res.arrayBuffer();
           const check = await validatePaiementExcelTemplate(ab);
@@ -271,7 +319,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           }
         }
       } catch {
-        // Fallback vers localStorage ci-dessous
+        // Fallback vers localStorage / intégré ci-dessous
       }
 
       try {
@@ -285,6 +333,24 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
               state: 'ready',
               source: 'local',
               message: `Modèle Excel original importé prêt (${PAIEMENT_TEMPLATE_FILENAME} · 21 colonnes).`,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fallback vers modèle intégré ci-dessous
+      }
+
+      try {
+        if (DEFAULT_PAIEMENT_TEMPLATE_B64) {
+          const embeddedBytes = base64ToUint8(DEFAULT_PAIEMENT_TEMPLATE_B64);
+          const check = await validatePaiementExcelTemplate(embeddedBytes);
+          if (check.valid && !cancelled) {
+            setTemplateBuffer(embeddedBytes);
+            setTemplateStatus({
+              state: 'ready',
+              source: 'embedded',
+              message: `Modèle Excel original intégré prêt (${PAIEMENT_TEMPLATE_FILENAME} · 21 colonnes).`,
             });
             return;
           }
@@ -319,8 +385,9 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   useEffect(() => {
     setHoursOverrides(loadHoursOverridesForDate(companyId, selectedDate));
     setVarietyOverrides(loadVarietyOverridesForDate(companyId, selectedDate));
-    setManualPaymentAmounts({});
+    setManualPaymentAmounts(loadManualAmountsForDate(companyId, selectedDate));
     setManualDraftInputs({});
+    setManualValidationErrors({});
     setEditingRowKey(null);
     setQuickCaissesDrafts({});
     setQuickFixFeedback({});
@@ -514,19 +581,20 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     [...remotePointages, ...localPtgs].forEach((p) => {
       if (!p || p.date !== selectedDate) return;
       if (p.company_id && p.company_id !== companyId) return;
-      const k =
-        p.numero_ouvrier && Number(p.numero_ouvrier) > 0
-          ? `num:${p.numero_ouvrier}`
-          : p.ouvrier_id
-          ? `id:${p.ouvrier_id}`
-          : `ptg:${p.id}`;
+      const baseKey = p.ouvrier_id
+        ? `id:${p.ouvrier_id}`
+        : p.numero_ouvrier && Number(p.numero_ouvrier) > 0
+        ? `num:${p.numero_ouvrier}`
+        : `ptg:${p.id}`;
+      const domKey = (p.domaine_id || defaultDomaineId || 'dom_d2').trim();
+      const k = `${baseKey}__dom:${domKey}`;
       const prev = byKey.get(k);
       if (!prev || Number(p.timestamp || 0) >= Number(prev.timestamp || 0)) {
         byKey.set(k, p);
       }
     });
     return Array.from(byKey.values());
-  }, [companyId, selectedDate, remotePointages, storageTick]);
+  }, [companyId, selectedDate, defaultDomaineId, remotePointages, storageTick]);
 
   const mergedAffectations = useMemo<AffectationTache[]>(() => {
     const localAffs = storage.getAffectations(companyId, selectedDate);
@@ -827,10 +895,17 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
   const handleManualDraftChange = (rowKey: string, val: string) => {
     if (isReadOnly || preview.isHistoricalFrozen) return;
     setManualDraftInputs((prev) => ({ ...prev, [rowKey]: val }));
+    setManualValidationErrors((prev) => {
+      if (!prev[rowKey]) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
     setManualPaymentAmounts((prev) => {
       if (!prev[rowKey]) return prev;
       const next = { ...prev };
       delete next[rowKey];
+      saveManualAmountsForDate(companyId, selectedDate, next);
       return next;
     });
   };
@@ -840,44 +915,72 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
     const raw = (manualDraftInputs[rowKey] ?? '').replace(',', '.').trim();
     const amount = Number(raw);
     if (!raw || !Number.isFinite(amount) || amount < 0) {
+      const errMsg =
+        "Veuillez saisir un montant valide (>= 0 DH) pour l'ouvrier n°35 avant de cliquer sur Valider manuellement.";
+      setManualValidationErrors((prev) => ({
+        ...prev,
+        [rowKey]: errMsg,
+      }));
       setExportFeedback({
         type: 'error',
-        message: "Veuillez saisir un montant valide (>= 0 DH) pour l'ouvrier n°35 avant de valider manuellement.",
+        message: errMsg,
       });
       return;
     }
-    setExportFeedback(null);
-    setManualPaymentAmounts((prev) => ({
-      ...prev,
-      [rowKey]: {
-        amount: roundPaiementAmount(amount),
-        validated: true,
-        validatedAt: new Date().toISOString(),
-      },
-    }));
-  };
-
-  const handleResetManualValidation = (rowKey: string) => {
-    if (isReadOnly || preview.isHistoricalFrozen) return;
-    setManualPaymentAmounts((prev) => {
+    setManualValidationErrors((prev) => {
+      if (!prev[rowKey]) return prev;
       const next = { ...prev };
       delete next[rowKey];
       return next;
     });
+    setExportFeedback(null);
+    setManualPaymentAmounts((prev) => {
+      const next = {
+        ...prev,
+        [rowKey]: {
+          amount: roundPaiementAmount(amount),
+          validated: true,
+          validatedAt: new Date().toISOString(),
+        },
+      };
+      saveManualAmountsForDate(companyId, selectedDate, next);
+      return next;
+    });
   };
 
-  const handleExportExcel = async () => {
+  const handleResetManualValidation = (rowKey: string) => {
+    if (isReadOnly || preview.isHistoricalFrozen) return;
+    setManualValidationErrors((prev) => {
+      if (!prev[rowKey]) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+    setManualPaymentAmounts((prev) => {
+      const next = { ...prev };
+      delete next[rowKey];
+      saveManualAmountsForDate(companyId, selectedDate, next);
+      return next;
+    });
+  };
+
+  const handleExportExcel = async (snapshotStatus: PaiementSnapshotStatus = 'VALIDÉE') => {
     if (isReadOnly) return;
-    if (preview.blockedManualPaymentRowsCount > 0) {
+    if (preview.isHistoricalFrozen && preview.frozenSnapshot) {
+      await handleReexportSnapshot(preview.frozenSnapshot);
+      return;
+    }
+    if (exportBlockingReasons.length > 0) {
+      clearLastExportFile();
       setExportFeedback({
         type: 'error',
-        message:
-          "Export bloqué : veuillez saisir le montant du paiement de l'ouvrier n°35 et attendre votre validation manuelle avant de confirmer.",
+        message: `Export bloqué : ${exportBlockingReasons.join(' · ')}`,
       });
       return;
     }
     setIsExporting(true);
     setExportFeedback(null);
+    clearLastExportFile();
     try {
       const res = await exportPaiementExcel({
         companyId,
@@ -888,34 +991,57 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
         templateBuffer,
         includeTotauxSheet: true,
         persistSnapshot: true,
+        snapshotStatus,
       });
       if (res.success) {
+        setExportHistory(loadPaiementExportHistory(companyId));
+        updateLastExportFile(res.buffer, res.filename);
+        const baseMsg = `${
+          snapshotStatus === 'BROUILLON'
+            ? 'Brouillon recalculé et exporté'
+            : 'Export VALIDÉE définitivement figé'
+        } : ${res.filename} (${res.totalLignes} ligne(s) · ${formatDHDisplay(res.grandTotalDH)} DH)`;
+        setExportFeedback({
+          type: 'success',
+          message: res.warning ? `${baseMsg} — Attention : ${res.warning}` : baseMsg,
+        });
         if (res.snapshot) {
-          await syncSavePaiementSnapshotToSupabase(
+          void syncSavePaiementSnapshotToSupabase(
             currentUser,
             res.snapshot,
             isSupabaseConfigured ? supabase : null
-          );
+          ).catch((err) => {
+            console.warn('[ExportPaiementView] Échec synchro snapshot vers Supabase:', err);
+          });
         }
-        setExportHistory(loadPaiementExportHistory(companyId));
-        setExportFeedback({
-          type: 'success',
-          message: `Export généré depuis le modèle original : ${res.filename} (${res.totalLignes} ligne(s) · ${formatDHDisplay(res.grandTotalDH)} DH)`,
-        });
       } else {
         setExportFeedback({
           type: 'error',
           message: res.error || 'Échec de l’export Excel.',
         });
       }
+    } catch (err: unknown) {
+      setExportFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Erreur inattendue lors de l’export Excel.',
+      });
     } finally {
       setIsExporting(false);
     }
   };
 
   const handleReexportSnapshot = async (snapshot: PaiementExportSnapshot) => {
+    if (!templateBuffer) {
+      clearLastExportFile();
+      setExportFeedback({
+        type: 'error',
+        message: `Téléchargement bloqué : le modèle Excel original "${PAIEMENT_TEMPLATE_FILENAME}" est manquant ou en cours de chargement.`,
+      });
+      return;
+    }
     setReexportingId(snapshot.id);
     setExportFeedback(null);
+    clearLastExportFile();
     try {
       const res = await reexportPaiementSnapshotExcel({
         snapshot,
@@ -924,6 +1050,7 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
         includeTotauxSheet: true,
       });
       if (res.success) {
+        updateLastExportFile(res.buffer, res.filename);
         setExportFeedback({
           type: 'success',
           message: `Snapshot historique téléchargé à l'identique : ${res.filename} (${res.totalLignes} ligne(s) · ${formatDHDisplay(res.grandTotalDH)} DH)`,
@@ -934,6 +1061,11 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           message: res.error || 'Impossible de re-télécharger ce snapshot.',
         });
       }
+    } catch (err: unknown) {
+      setExportFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Erreur inattendue lors du téléchargement du snapshot.',
+      });
     } finally {
       setReexportingId(null);
     }
@@ -1188,14 +1320,38 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
 
   const manualValidationRows = preview.rows.filter((r) => r.requiresManualPaymentValidation);
 
+  const exportBlockingReasons: string[] = [];
+  if (templateStatus.state === 'loading') {
+    exportBlockingReasons.push('Chargement du modèle Excel original en cours...');
+  } else if (templateStatus.state !== 'ready' || !templateBuffer) {
+    exportBlockingReasons.push(
+      `Modèle Excel original "${PAIEMENT_TEMPLATE_FILENAME}" manquant ou invalide (utilisez "Importer .xlsx" ci-dessus).`
+    );
+  }
+  if (preview.rows.length > 0 && !preview.isHistoricalFrozen) {
+    preview.rows.forEach((r) => {
+      if (r.needsVarietySelection) {
+        exportBlockingReasons.push(
+          `${r.nomOuvrier} (${r.DT}) : sélection de variété requise (Cerise ou Ronde) dans la fiche ci-dessous.`
+        );
+      }
+      if (r.missingQuantityBlocked) {
+        exportBlockingReasons.push(
+          `${r.nomOuvrier} (${r.DT}) : nombre de caisses (> 0) requis pour ${r.tache} dans la fiche ci-dessous.`
+        );
+      }
+      if (r.manualPaymentBlocked) {
+        exportBlockingReasons.push(
+          `${r.ouvrierId || `n°${r.numeroOuvrier}`} (${r.nomOuvrier} · ${r.DT}) : saisissez le montant puis cliquez sur "Valider manuellement".`
+        );
+      }
+    });
+  }
+
   const canRunExport =
     !isExporting &&
-    templateStatus.state === 'ready' &&
-    Boolean(templateBuffer) &&
     preview.rows.length > 0 &&
-    preview.blockedVarietyRowsCount === 0 &&
-    preview.blockedMissingQuantityRowsCount === 0 &&
-    preview.blockedManualPaymentRowsCount === 0;
+    exportBlockingReasons.length === 0;
 
   return (
     <div className="space-y-3 pb-24">
@@ -1332,17 +1488,53 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           </div>
         </div>
 
-        {/* Indicateur historique figé si la date a déjà été exportée */}
+        {/* Indicateur historique figé VALIDÉE (strictement immuable) */}
         {preview.isHistoricalFrozen && preview.frozenSnapshot && (
-          <div className="rounded-xl bg-slate-900 text-white p-3 flex items-start gap-2.5 text-xs">
-            <Lock className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-bold">Paiement historique figé (non-rétroactif)</p>
-              <p className="text-slate-300 text-[11px] mt-0.5">
-                Exporté le {new Date(preview.frozenSnapshot.exportedAt).toLocaleString('fr-FR')} par{' '}
-                {preview.frozenSnapshot.exportedByNom}. Les modifications ultérieures des tarifs ne modifient jamais ces montants.
-              </p>
+          <div className="space-y-2">
+            <div className="rounded-xl bg-slate-900 text-white p-3 flex items-start gap-2.5 text-xs">
+              <Lock className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Paiement VALIDÉE figé (strictement immuable · non-rétroactif)</p>
+                <p className="text-slate-300 text-[11px] mt-0.5">
+                  Validé le {new Date(preview.frozenSnapshot.exportedAt).toLocaleString('fr-FR')} par{' '}
+                  {preview.frozenSnapshot.exportedByNom}. Aucune modification ni aucun nouveau pointage ne modifie cet export validé.
+                </p>
+              </div>
             </div>
+            {preview.newDataDetectedSinceLastExport && (
+              <div className="rounded-xl bg-amber-50 border border-amber-300 text-amber-950 p-2.5 text-[11px] flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Nouvelles données détectées après validation :</strong>{' '}
+                  {preview.snapshotDiffSummary || `${preview.newPointagesCountSinceSnapshot || 0} élément(s)`}.
+                  Cet export VALIDÉE reste intact pour éviter tout double paiement silencieux.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Indicateur BROUILLON recalculable (ne bloque jamais les nouveaux pointages) */}
+        {!preview.isHistoricalFrozen && preview.draftSnapshot && (
+          <div className="rounded-xl bg-amber-50 border border-amber-300 text-amber-950 p-3 flex items-start justify-between gap-2.5 text-xs">
+            <div className="flex items-start gap-2">
+              <History className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">
+                  Snapshot BROUILLON existant ({new Date(preview.draftSnapshot.exportedAt).toLocaleString('fr-FR')})
+                </p>
+                <p className="text-[11px] text-amber-900 mt-0.5">
+                  {preview.newDataDetectedSinceLastExport
+                    ? `Nouvelles données détectées depuis le brouillon (${preview.snapshotDiffSummary}). L'aperçu ci-dessous est recalculé en direct.`
+                    : 'Le brouillon reste recalculable tant qu’il n’est pas validé définitivement.'}
+                </p>
+              </div>
+            </div>
+            {preview.newDataDetectedSinceLastExport && (
+              <span className="shrink-0 text-[10px] font-black bg-amber-200 text-amber-950 px-2 py-0.5 rounded-md border border-amber-300">
+                À jour / Recalculé
+              </span>
+            )}
           </div>
         )}
 
@@ -1428,6 +1620,12 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                         inputMode="decimal"
                         value={draftVal}
                         onChange={(e) => handleManualDraftChange(row.rowKey, e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !isValidated) {
+                            e.preventDefault();
+                            handleValidateManualPayment(row.rowKey);
+                          }
+                        }}
                         placeholder="Montant du paiement n°35 (DH)"
                         aria-label={`Montant du paiement pour ${row.ouvrierId}`}
                         className="flex-1 min-h-[40px] px-3 rounded-lg border border-slate-300 bg-white text-sm font-black text-slate-900 tabular-nums focus:outline-none focus:border-emerald-600"
@@ -1451,6 +1649,11 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                         </button>
                       )}
                     </div>
+                    {manualValidationErrors[row.rowKey] && (
+                      <p className="text-[11px] font-bold text-red-700">
+                        {manualValidationErrors[row.rowKey]}
+                      </p>
+                    )}
                   </div>
                 );
               })}
@@ -1458,53 +1661,108 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
           </div>
         )}
 
-        {/* Bouton principal Export Excel (Administrateur uniquement) */}
+        {/* Boutons Export Excel : VALIDÉE (immuable) ou BROUILLON (recalculable) */}
         {!isReadOnly && (
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              disabled={!canRunExport}
-              className={`w-full min-h-[48px] px-4 rounded-xl font-black text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer shadow-xs ${
-                !canRunExport
-                  ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-                  : 'bg-emerald-700 hover:bg-emerald-800 text-white'
-              }`}
-            >
-              <Download className="w-5 h-5" />
-              <span>
-                {isExporting
-                  ? 'Génération Excel en cours...'
-                  : 'VALIDER ET EXPORTER PAIEMENT EXCEL (.xlsx)'}
-              </span>
-            </button>
+          <div className="space-y-2">
+            {preview.isHistoricalFrozen && preview.frozenSnapshot ? (
+              <button
+                type="button"
+                onClick={() => void handleReexportSnapshot(preview.frozenSnapshot!)}
+                disabled={reexportingId === preview.frozenSnapshot.id}
+                className={`w-full min-h-[48px] px-4 rounded-xl font-black text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer shadow-xs ${
+                  !templateBuffer || reexportingId === preview.frozenSnapshot.id
+                    ? 'bg-slate-200 text-slate-500'
+                    : 'bg-slate-900 hover:bg-slate-800 text-white'
+                }`}
+              >
+                <Download className="w-5 h-5" />
+                <span>TÉLÉCHARGER L’EXPORT VALIDÉE FIGÉ (.xlsx)</span>
+              </button>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExportExcel('BROUILLON')}
+                  disabled={isExporting || preview.rows.length === 0}
+                  className={`w-full min-h-[46px] px-3 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 transition active:scale-[0.99] border-2 ${
+                    isExporting || preview.rows.length === 0
+                      ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                      : !canRunExport
+                      ? 'bg-amber-50/70 border-amber-300 text-amber-800 cursor-pointer'
+                      : 'bg-amber-50 hover:bg-amber-100 border-amber-400 text-amber-950 cursor-pointer'
+                  }`}
+                >
+                  <History className="w-4 h-4" />
+                  <span>
+                    {preview.draftSnapshot
+                      ? 'RECALCULER & EXPORTER BROUILLON'
+                      : 'EXPORTER EN BROUILLON (.xlsx)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportExcel('VALIDÉE')}
+                  disabled={isExporting || preview.rows.length === 0}
+                  className={`w-full min-h-[46px] px-3 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 transition active:scale-[0.99] shadow-xs ${
+                    isExporting || preview.rows.length === 0
+                      ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                      : !canRunExport
+                      ? 'bg-slate-300 text-slate-700 hover:bg-slate-400 cursor-pointer'
+                      : 'bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer'
+                  }`}
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {isExporting
+                      ? 'Génération Excel en cours...'
+                      : 'VALIDER & EXPORTER PAIEMENT (.xlsx)'}
+                  </span>
+                </button>
+              </div>
+            )}
             {!canRunExport &&
               !preview.isHistoricalFrozen &&
               preview.rows.length > 0 &&
-              (preview.blockedVarietyRowsCount > 0 ||
-                preview.blockedMissingQuantityRowsCount > 0 ||
-                preview.blockedManualPaymentRowsCount > 0) && (
-                <p className="text-[11px] font-semibold text-amber-800 text-center">
-                  Complétez les lignes bloquées ou à valider directement ci-dessous pour exporter.
-                </p>
+              exportBlockingReasons.length > 0 && (
+                <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 text-[11px] text-amber-950 space-y-1">
+                  <p className="font-bold">Action(s) requise(s) avant l’export Excel :</p>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {exportBlockingReasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
               )}
           </div>
         )}
 
         {exportFeedback && (
           <div
-            className={`rounded-xl p-3 text-xs font-semibold flex items-start gap-2 ${
+            className={`rounded-xl p-3 text-xs font-semibold flex flex-col gap-2 ${
               exportFeedback.type === 'success'
                 ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
                 : 'bg-red-50 border border-red-200 text-red-900'
             }`}
           >
-            {exportFeedback.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2">
+              {exportFeedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+              )}
+              <span>{exportFeedback.message}</span>
+            </div>
+            {exportFeedback.type === 'success' && lastExportFile && (
+              <a
+                href={lastExportFile.url}
+                download={lastExportFile.filename}
+                rel="noopener"
+                className="inline-flex items-center justify-center gap-1.5 self-start min-h-[36px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Télécharger {lastExportFile.filename}</span>
+              </a>
             )}
-            <span>{exportFeedback.message}</span>
           </div>
         )}
       </section>
@@ -2359,17 +2617,32 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
 
           {showHistory && (
             <div className="divide-y divide-slate-100 border-t border-slate-100">
-              {exportHistory.map((snap) => (
+              {exportHistory.map((snap) => {
+                const snapStatus = normalizePaiementSnapshotStatus(snap.status);
+                const isValidated = snapStatus === 'VALIDÉE';
+                return (
                 <div
                   key={snap.id}
                   className="px-4 py-2.5 flex flex-col gap-2 text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="font-bold text-slate-900 truncate">{snap.filename}</p>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className="font-bold text-slate-900 truncate">{snap.filename}</p>
+                        <span
+                          className={`text-[10px] font-black px-1.5 py-0.5 rounded border shrink-0 ${
+                            isValidated
+                              ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                              : 'bg-amber-100 border-amber-300 text-amber-900'
+                          }`}
+                        >
+                          {snapStatus}
+                        </span>
+                      </div>
                       <p className="text-[11px] text-slate-500">
-                        {snap.dateIso} · {snap.totalOuvriersDistincts} ouvrier(s) · Figé le{' '}
-                        {new Date(snap.exportedAt).toLocaleDateString('fr-FR')}
+                        {snap.dateIso} · {snap.totalOuvriersDistincts} ouvrier(s) ·{' '}
+                        {isValidated ? 'Validé' : 'Brouillon'} le{' '}
+                        {new Date(snap.exportedAt).toLocaleString('fr-FR')}
                       </p>
                     </div>
                     <span className="font-black text-emerald-800 tabular-nums shrink-0">
@@ -2396,7 +2669,8 @@ export const ExportPaiementView: React.FC<ExportPaiementViewProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

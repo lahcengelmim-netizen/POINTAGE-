@@ -14,6 +14,7 @@
 
 import { UserAccount } from '../types';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
+import { getTodayIsoDate } from '../utils/dateUtils';
 import {
   migrateLegacySyncQueue,
   getAllPendingOutboxCounts,
@@ -350,14 +351,6 @@ export interface GlobalSyncReport {
 
 const inFlightSyncByCompany = new Map<string, Promise<GlobalSyncReport>>();
 
-function getTodayIso(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 export async function syncBidirectionalAll(options: GlobalSyncOptions): Promise<GlobalSyncReport> {
   const companyId = (options.companyId || options.user?.company_id || '').trim();
   const mutexKey = `${companyId}__${options.user?.id || 'anon'}`;
@@ -440,6 +433,25 @@ async function executeBidirectionalSync(options: GlobalSyncOptions): Promise<Glo
     const sbClient = options.supabaseClient ?? (isSupabaseConfigured ? supabase : null);
     const supaPushAllowedTables = new Set<string>(scope.allowedCorePushTables);
     const skipSessionCheck = options.skipSessionCheck ?? Boolean(options.supabaseClient);
+
+    if (!sbClient) {
+      pushError('supabase', {
+        code: 'SUPABASE_UNCONFIGURED',
+        message: 'Configuration Supabase absente (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).',
+      });
+    } else if (!skipSessionCheck && sbClient?.auth?.getSession) {
+      try {
+        const { data: sessionData, error: sessionErr } = await sbClient.auth.getSession();
+        if (sessionErr || !sessionData?.session) {
+          pushError('auth', {
+            code: 'SESSION_MISSING',
+            message: sessionErr?.message || 'Session Supabase absente ou expirée.',
+          });
+        }
+      } catch (err: any) {
+        pushError('auth', err);
+      }
+    }
 
     // 1b. Filet de sécurité Admin : mettre en file OUTBOX les données locales réelles absentes de Supabase
     if (scope.isAdmin && sbClient && !options.skipAdminBackfill) {
@@ -673,7 +685,7 @@ async function executeBidirectionalSync(options: GlobalSyncOptions): Promise<Glo
 
     if (scope.canPullPaiement && sbClient) {
       try {
-        const targetDate = options.dateIso || getTodayIso();
+        const targetDate = options.dateIso || getTodayIsoDate();
         const [tarRes, snapRes] = await Promise.all([
           syncLoadPaiementTariffsFromSupabase(companyId, sbClient),
           syncLoadPaiementSnapshotsFromSupabase(companyId, sbClient),

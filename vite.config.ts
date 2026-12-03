@@ -10,7 +10,8 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        // Activation contrôlée de la nouvelle version (sans effacer localStorage / IndexedDB)
+        registerType: 'prompt',
         includeAssets: ['icon.svg'],
         manifest: {
           id: '/',
@@ -33,27 +34,54 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
+          cleanupOutdatedCaches: true,
+          navigateFallbackDenylist: [/^\/api\//, /^\/templates\//],
           globPatterns: ['**/*.{js,css,html,svg,png,ico,json}'],
           runtimeCaching: [
             {
-              urlPattern: ({ request }) => request.mode === 'navigate',
+              urlPattern: ({ url }) => url.pathname.startsWith('/templates/'),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'html-cache',
-                networkTimeoutSeconds: 3,
+                cacheName: 'excel-templates-v1',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
                 cacheableResponse: {
                   statuses: [0, 200],
                 },
               },
             },
             {
+              urlPattern: ({ request }) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'html-cache-v2',
+                networkTimeoutSeconds: 3,
+                expiration: {
+                  maxEntries: 15,
+                  maxAgeSeconds: 60 * 60 * 24,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              // NetworkFirst pour JS/CSS/workers : évite qu'un ancien bundle JS reste bloqué en cache
               urlPattern: ({ request }) =>
                 request.destination === 'style' ||
                 request.destination === 'script' ||
                 request.destination === 'worker',
-              handler: 'CacheFirst',
+              handler: 'NetworkFirst',
               options: {
-                cacheName: 'assets-cache',
+                cacheName: 'assets-network-first-v2',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 80,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
                 cacheableResponse: {
                   statuses: [0, 200],
                 },
@@ -63,7 +91,11 @@ export default defineConfig(() => {
               urlPattern: ({ request }) => request.destination === 'image',
               handler: 'CacheFirst',
               options: {
-                cacheName: 'image-cache',
+                cacheName: 'image-cache-v2',
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
                 cacheableResponse: {
                   statuses: [0, 200],
                 },

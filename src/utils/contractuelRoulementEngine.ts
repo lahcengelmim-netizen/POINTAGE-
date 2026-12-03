@@ -21,6 +21,7 @@ import {
   normalizeStatutValidation,
   roundAmount,
 } from './contractuelWorkflow';
+import { getTodayIsoDate } from './dateUtils';
 
 function stripAccentsUpper(value?: string | null): string {
   return String(value || '')
@@ -69,7 +70,7 @@ export function getQuinzaineFromDate(dateIso: string): {
   const clean = String(dateIso || '').slice(0, 10);
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
   if (!m) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayIsoDate();
     return getQuinzaineFromDate(today);
   }
   const ym = `${m[1]}-${m[2]}`;

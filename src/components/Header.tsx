@@ -9,6 +9,7 @@ import { Calendar, Download, WifiOff, Clock, RefreshCw, Eye } from 'lucide-react
 import { Company, UserAccount } from '../types';
 import { usePWAInstall, useOnlineStatus } from '../hooks/usePWAInstall';
 import { formatDateJJMM } from '../utils/whatsappFormatter';
+import { getTodayIsoDate } from '../utils/dateUtils';
 import { SyncSummaryStatus } from '../services/syncOutbox';
 
 interface HeaderProps {
@@ -50,7 +51,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [showDatePicker, setShowDatePicker] = useState(false);
 
   // Vérifier si la date sélectionnée est aujourd'hui
-  const today = new Date().toISOString().split('T')[0];
+  const today = getTodayIsoDate();
   const isToday = selectedDate === today;
   const isReadOnly = currentUser?.role === 'lecteur';
 

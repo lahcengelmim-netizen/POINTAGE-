@@ -6,7 +6,7 @@
  * - Sauvegarde et restauration des données
  */
 
-import React, { useState, useId } from 'react';
+import React, { useState, useId, useEffect, useCallback } from 'react';
 import {
   Users,
   Tag,
@@ -29,17 +29,25 @@ import {
   MapPin,
   ArrowUp,
   ArrowDown,
+  RefreshCw,
+  Clock,
 } from 'lucide-react';
-import { Company, Ouvrier, Tache, Domaine } from '../types';
+import { Company, Ouvrier, Tache, Domaine, Pointage, AffectationTache } from '../types';
 import * as storage from '../services/storage';
 import { syncBidirectionalAll } from '../services/globalSyncService';
-import { classifySyncError, recordSyncOutcome } from '../services/syncOutbox';
+import {
+  OUTBOX_KEYS,
+  classifySyncError,
+  getOutboxOpForEntity,
+  recordSyncOutcome,
+} from '../services/syncOutbox';
 import { useUser } from '../context/UserContext';
 import { ImportOuvriersModal } from './ImportOuvriersModal';
 import { ImportTachesModal } from './ImportTachesModal';
 import { GestionComptesModal } from './GestionComptesModal';
-import { exportPointageExcel } from '../utils/excelExporter';
+import { exportPointageExcel, fetchMergedHistoriqueForDates } from '../utils/excelExporter';
 import { formatTacheLabel } from '../utils/tacheUtils';
+import { getLocalDatesInRange, getTodayIsoDate } from '../utils/dateUtils';
 
 interface GestionPatronProps {
   currentCompany: Company;
@@ -139,8 +147,41 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
   const [exportSingleDate, setExportSingleDate] = useState<string>(selectedDate);
   const [exportStartDate, setExportStartDate] = useState<string>(selectedDate);
   const [exportEndDate, setExportEndDate] = useState<string>(selectedDate);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [exportSuccessMessage, setExportSuccessMessage] = useState<string | null>(null);
   const [exportErrorMessage, setExportErrorMessage] = useState<string | null>(null);
+
+  // Historique fusionné (Supabase + cache local + Outbox)
+  const [historiqueLoading, setHistoriqueLoading] = useState(false);
+  const [historiqueData, setHistoriqueData] = useState<{
+    pointages: Pointage[];
+    affectations: AffectationTache[];
+    fromSupabase: boolean;
+    pendingPointageCount: number;
+    error?: string;
+  } | null>(null);
+
+  const loadHistoriqueForSelectedDate = useCallback(async () => {
+    setHistoriqueLoading(true);
+    try {
+      const merged = await fetchMergedHistoriqueForDates(currentCompany.id, [selectedDate]);
+      setHistoriqueData({
+        pointages: merged.pointages,
+        affectations: merged.affectations,
+        fromSupabase: merged.fromSupabase,
+        pendingPointageCount: merged.pendingPointageCount,
+        error: merged.error,
+      });
+    } finally {
+      setHistoriqueLoading(false);
+    }
+  }, [currentCompany.id, selectedDate]);
+
+  useEffect(() => {
+    if (activeSubTab === 'historique') {
+      void loadHistoriqueForSelectedDate();
+    }
+  }, [activeSubTab, loadHistoriqueForSelectedDate]);
 
   // Formulaire Société
   const [newCompanyNom, setNewCompanyNom] = useState('');
@@ -430,9 +471,12 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
 
   // --- ACTIONS EXPORT EXCEL ---
 
-  const handleTriggerExcelExport = () => {
+  const handleTriggerExcelExport = async () => {
+    if (isExportingExcel) return;
     setExportErrorMessage(null);
     setExportSuccessMessage(null);
+
+    let datesToFetch: string[] = [];
 
     // Validation préalable
     if (exportMode === 'unique') {
@@ -440,6 +484,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
         setExportErrorMessage('Veuillez sélectionner une date pour l\'export.');
         return;
       }
+      datesToFetch = [exportSingleDate];
     } else {
       if (!exportStartDate || !exportEndDate) {
         setExportErrorMessage('Veuillez renseigner la période complète (du ... au ...).');
@@ -449,29 +494,43 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
         setExportErrorMessage('Période invalide : la date de début doit être antérieure ou égale à la date de fin.');
         return;
       }
+      datesToFetch = getLocalDatesInRange(exportStartDate, exportEndDate);
     }
 
-    const res = exportPointageExcel(
-      currentCompany,
-      allOuvriers,
-      taches,
-      domaines,
-      defaultDomaineId,
-      {
-        mode: exportMode,
-        singleDate: exportSingleDate,
-        startDate: exportStartDate,
-        endDate: exportEndDate,
+    setIsExportingExcel(true);
+    try {
+      const merged = await fetchMergedHistoriqueForDates(currentCompany.id, datesToFetch);
+      const res = exportPointageExcel(
+        currentCompany,
+        allOuvriers,
+        taches,
+        domaines,
+        defaultDomaineId,
+        {
+          mode: exportMode,
+          singleDate: exportSingleDate,
+          startDate: exportStartDate,
+          endDate: exportEndDate,
+        },
+        {
+          pointages: merged.pointages,
+          affectations: merged.affectations,
+          heuresSupplementaires: merged.heuresSupplementaires,
+        }
+      );
+
+      if (!res.success) {
+        setExportErrorMessage(res.error || 'Erreur lors de la génération du fichier Excel.');
+        return;
       }
-    );
 
-    if (!res.success) {
-      setExportErrorMessage(res.error || 'Erreur lors de la génération du fichier Excel.');
-      return;
+      const sourceNote = merged.fromSupabase
+        ? ' (Supabase + cache local fusionnés)'
+        : ' (données locales)';
+      setExportSuccessMessage(`Export terminé : ${res.totalLignes} lignes${sourceNote}`);
+    } finally {
+      setIsExportingExcel(false);
     }
-
-    // Message de confirmation après export : "Export terminé : X lignes"
-    setExportSuccessMessage(`Export terminé : ${res.totalLignes} lignes`);
   };
 
   // --- ACTIONS SOCIÉTÉS ---
@@ -640,7 +699,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
       <button
         type="button"
         onClick={() => {
-          const today = new Date().toISOString().split('T')[0];
+          const today = getTodayIsoDate();
           setExportSingleDate(today);
           setExportStartDate(today);
           setExportEndDate(today);
@@ -1577,38 +1636,157 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
 
       {/* SOUS-ONGLET 3 : HISTORIQUE DES DATES */}
       {activeSubTab === 'historique' && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-4">
-          <div>
-            <h3 className="text-sm font-black text-slate-800">
-              Consultation des jours précédents
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Sélectionnez une date passée pour consulter les présences ou regénérer un récapitulatif.
-            </p>
+        <div className="space-y-3">
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-black text-slate-800">
+                  Consultation des jours précédents
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Sélectionnez une date passée pour consulter les présences ou regénérer un récapitulatif.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadHistoriqueForSelectedDate()}
+                disabled={historiqueLoading}
+                className="flex items-center gap-1 text-[11px] font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-1.5 rounded-xl transition cursor-pointer disabled:opacity-60 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${historiqueLoading ? 'animate-spin' : ''}`} />
+                <span>Actualiser</span>
+              </button>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
+              <label className="text-xs font-bold text-slate-700 block">
+                Date actuelle sélectionnée :
+              </label>
+              <input
+                type="date"
+                value={selectedDate}
+                onChange={(e) => {
+                  if (e.target.value) {
+                    onSelectDate(e.target.value);
+                  }
+                }}
+                className="w-full bg-white border border-slate-300 rounded-xl p-3 text-base font-black text-slate-800 focus:border-emerald-600 outline-none"
+              />
+
+              <button
+                type="button"
+                onClick={() => onSelectDate(getTodayIsoDate())}
+                className="w-full bg-emerald-600 text-white font-bold text-xs py-2 rounded-xl mt-1 hover:bg-emerald-700 transition cursor-pointer"
+              >
+                Revenir à la date d'aujourd'hui
+              </button>
+            </div>
           </div>
 
-          <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
-            <label className="text-xs font-bold text-slate-700 block">
-              Date actuelle sélectionnée :
-            </label>
-            <input
-              type="date"
-              value={selectedDate}
-              onChange={(e) => {
-                if (e.target.value) {
-                  onSelectDate(e.target.value);
-                }
-              }}
-              className="w-full bg-white border border-slate-300 rounded-xl p-3 text-base font-black text-slate-800 focus:border-emerald-600 outline-none"
-            />
+          {/* Récapitulatif fusionné (Supabase + Cache local + Outbox en attente) */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h4 className="text-xs font-black text-slate-800 uppercase tracking-wide">
+                  Pointages enregistrés du {selectedDate.split('-').reverse().join('/')}
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  {historiqueData?.fromSupabase
+                    ? 'Source : Supabase + données locales en attente'
+                    : 'Source : cache local (hors ligne ou session inactive)'}
+                </p>
+              </div>
+              <span className="text-xs font-black bg-emerald-100 text-emerald-900 px-2.5 py-1 rounded-xl border border-emerald-200">
+                {(historiqueData?.pointages || []).filter((p) => p.present !== false).length} pointage(s) présent(s)
+              </span>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => onSelectDate(new Date().toISOString().split('T')[0])}
-              className="w-full bg-emerald-600 text-white font-bold text-xs py-2 rounded-xl mt-1 hover:bg-emerald-700 transition"
-            >
-              Revenir à la date d'aujourd'hui
-            </button>
+            {historiqueData && historiqueData.pendingPointageCount > 0 && (
+              <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-2.5 text-xs font-bold flex items-center gap-2">
+                <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {historiqueData.pendingPointageCount} pointage(s) local(aux) en attente de synchronisation vers Supabase.
+                </span>
+              </div>
+            )}
+
+            {historiqueData?.error && (
+              <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-2.5 text-[11px] font-semibold">
+                Synchronisation distante partielle : {historiqueData.error}
+              </div>
+            )}
+
+            {historiqueLoading ? (
+              <div className="py-6 text-center text-xs text-slate-500 font-semibold">
+                Chargement et fusion des pointages...
+              </div>
+            ) : (historiqueData?.pointages || []).filter((p) => p.present !== false).length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">
+                Aucun pointage enregistré pour cette date.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden max-h-80 overflow-y-auto">
+                {(historiqueData?.pointages || [])
+                  .filter((p) => p.present !== false)
+                  .sort((a, b) => (a.numero_ouvrier || 0) - (b.numero_ouvrier || 0))
+                  .map((ptg) => {
+                    const worker = allOuvriers.find((o) => o.id === ptg.ouvrier_id);
+                    const domNom =
+                      domaines.find((d) => d.id === ptg.domaine_id)?.nom ||
+                      ptg.domaine_id ||
+                      'D2';
+                    const workerAffs = (historiqueData?.affectations || []).filter(
+                      (a) =>
+                        a.ouvrier_id === ptg.ouvrier_id &&
+                        (!a.domaine_id || !ptg.domaine_id || a.domaine_id === ptg.domaine_id)
+                    );
+                    const outboxOp = getOutboxOpForEntity(
+                      OUTBOX_KEYS.POINTAGE,
+                      'pointages',
+                      ptg.id
+                    );
+                    return (
+                      <div
+                        key={ptg.id}
+                        className="p-2.5 flex items-center justify-between gap-2 text-xs bg-white hover:bg-slate-50"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-800 truncate">
+                            #{worker?.numero ?? ptg.numero_ouvrier} — {worker?.nom || `Ouvrier #${ptg.numero_ouvrier}`}
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap mt-0.5">
+                            <span className="font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
+                              {domNom}
+                            </span>
+                            <span>{ptg.heure || '07:00'}</span>
+                            <span>
+                              •{' '}
+                              {workerAffs.length > 0
+                                ? `${workerAffs.length} tâche(s)`
+                                : 'Sans serre / tâche assignée'}
+                            </span>
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-lg shrink-0 ${
+                            outboxOp
+                              ? outboxOp.lastError
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {outboxOp
+                            ? outboxOp.lastError
+                              ? 'Erreur sync'
+                              : 'En attente'
+                            : 'Synchronisé'}
+                        </span>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1907,11 +2085,12 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleTriggerExcelExport}
-                className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-black py-2.5 rounded-xl text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5"
+                onClick={() => void handleTriggerExcelExport()}
+                disabled={isExportingExcel}
+                className="flex-1 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white font-black py-2.5 rounded-xl text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
-                <span>Générer et télécharger</span>
+                <span>{isExportingExcel ? 'Fusion & export...' : 'Générer et télécharger'}</span>
               </button>
             </div>
           </div>

@@ -3,6 +3,7 @@ import { MinusCircle, Plus, X, CheckCircle2, AlertCircle, Calendar, AlertTriangl
 import { StockProduit, StockProduitSynthese } from '../../types';
 import { addSortieBatch, generateIdempotencyKey } from '../../services/stockService';
 import { StockProProduitModal } from './StockProProduitModal';
+import { getTodayIsoDate } from '../../utils/dateUtils';
 
 interface StockProSortieModalProps {
   isOpen: boolean;
@@ -58,7 +59,7 @@ export const StockProSortieModal: React.FC<StockProSortieModalProps> = ({
   const [selectedItems, setSelectedItems] = useState<SelectedSortieItem[]>([]);
 
   // Formulaire d'informations communes (conservé 100% intact)
-  const [dateInput, setDateInput] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [dateInput, setDateInput] = useState<string>(() => getTodayIsoDate());
   const [domaineId, setDomaineId] = useState<string>('dom_d2'); // D2 par défaut
   const [serreInput, setSerreInput] = useState<string>('');
   const [tiersInput, setTiersInput] = useState<string>('');

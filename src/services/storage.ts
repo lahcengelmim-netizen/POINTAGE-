@@ -1007,9 +1007,9 @@ export function getActiveOuvriers(companyId: string): Ouvrier[] {
   return getOuvriers(companyId).filter((o) => o.actif);
 }
 
-export function getOuvrierByNumero(companyId: string, numero: number): Ouvrier | undefined {
+export function getOuvrierByNumero(companyId: string, numero: number | string): Ouvrier | undefined {
   const activeWorkers = getActiveOuvriers(companyId);
-  return activeWorkers.find((o) => o.numero === numero);
+  return activeWorkers.find((o) => Number(o.numero) === Number(numero) || String(o.numero) === String(numero));
 }
 
 export interface SaveOuvrierResult {
@@ -1478,7 +1478,9 @@ export function addPointage(
 
   // Vérification de sécurité: l'ouvrier existe-t-il et est-il actif ?
   const ouvriers = getActiveOuvriers(companyId);
-  const ouvrier = ouvriers.find((o) => o.id === ouvrierId);
+  const ouvrier = ouvriers.find(
+    (o) => o.id === ouvrierId || Number(o.numero) === Number(ouvrierId) || String(o.numero) === String(ouvrierId)
+  );
 
   if (!ouvrier) {
     return {
@@ -1656,6 +1658,7 @@ export function updatePointage(
     if (updates.serre_nom !== undefined) {
       all[idx].serre_nom = updates.serre_nom;
     }
+    all[idx].timestamp = Date.now();
     safeSetItem(STORAGE_KEYS.POINTAGES, JSON.stringify(all));
     addToPointageSyncQueue('pointages', all[idx], 'upsert');
     notifyListeners();
@@ -2675,6 +2678,13 @@ export function deleteTacheSupplementaire(
 
 // ------------------------- SUIVI DU GAZOIL -------------------------
 
+export function roundGazoilLitres(value: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const rounded = Math.round(num * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 const DEFAULT_GAZOIL_CONFIG: GazoilConfig = {
   stockInitial: 0,
   initialSet: false,
@@ -2685,8 +2695,12 @@ const DEFAULT_GAZOIL_CONFIG: GazoilConfig = {
 
 export function requestBrowserNotificationPermission(): void {
   if (typeof window !== 'undefined' && 'Notification' in window) {
-    if (Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {});
+    try {
+      if (Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+      }
+    } catch {
+      // Ignorer dans les environnements sandbox/WebView
     }
   }
 }
@@ -2694,28 +2708,31 @@ export function requestBrowserNotificationPermission(): void {
 function sendBrowserNotification(title: string, body: string): void {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
 
-  if (Notification.permission === 'granted') {
+  const tryShow = () => {
     try {
       new Notification(title, {
         body,
         icon: '/favicon.svg',
       });
-    } catch (e) {
-      console.warn('Erreur affichage notification:', e);
+    } catch {
+      // Sur Android Chrome/PWA ou iFrame, new Notification() peut lever Illegal constructor
     }
-  } else if (Notification.permission === 'default') {
-    Notification.requestPermission().then((permission) => {
-      if (permission === 'granted') {
-        try {
-          new Notification(title, {
-            body,
-            icon: '/favicon.svg',
-          });
-        } catch (e) {
-          console.warn('Erreur affichage notification:', e);
-        }
-      }
-    }).catch(() => {});
+  };
+
+  try {
+    if (Notification.permission === 'granted') {
+      tryShow();
+    } else if (Notification.permission === 'default' && typeof Notification.requestPermission === 'function') {
+      Notification.requestPermission()
+        .then((permission) => {
+          if (permission === 'granted') {
+            tryShow();
+          }
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Ignorer toute erreur de permission navigateur
   }
 }
 
@@ -2757,9 +2774,9 @@ export function saveGazoilConfig(
 }
 
 export function setStockInitialGazoil(companyId: string, stockInitial: number): GazoilConfig {
-  const current = getGazoilConfig(companyId);
+  const safeVal = roundGazoilLitres(Math.max(0, Number(stockInitial) || 0));
   const updated = saveGazoilConfig(companyId, {
-    stockInitial: Math.max(0, stockInitial),
+    stockInitial: safeVal,
     initialSet: true,
   });
 
@@ -2769,8 +2786,9 @@ export function setStockInitialGazoil(companyId: string, stockInitial: number): 
 }
 
 export function setSeuilAlerteGazoil(companyId: string, seuilAlerte: number): GazoilConfig {
+  const safeVal = roundGazoilLitres(Math.max(0, Number(seuilAlerte) || 0));
   const updated = saveGazoilConfig(companyId, {
-    seuilAlerte: Math.max(0, seuilAlerte),
+    seuilAlerte: safeVal,
   });
   checkAndNotifyStockBas(companyId);
   return updated;
@@ -2783,7 +2801,11 @@ export function getGazoilMouvements(companyId: string): GazoilMouvement[] {
     const all: GazoilMouvement[] = raw ? JSON.parse(raw) : [];
     return all
       .filter((m) => m.company_id === companyId)
-      .sort((a, b) => b.timestamp - a.timestamp); // Du plus récent au plus ancien
+      .sort((a, b) => {
+        const dateCmp = String(b.date || '').localeCompare(String(a.date || ''));
+        if (dateCmp !== 0) return dateCmp;
+        return (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0);
+      });
   } catch (e) {
     console.error('Erreur getGazoilMouvements:', e);
     return [];
@@ -2794,28 +2816,37 @@ export function calculerStockGazoil(companyId: string) {
   const config = getGazoilConfig(companyId);
   const mouvements = getGazoilMouvements(companyId);
 
-  let totalEntrees = 0;
-  let totalSorties = 0;
+  let sumEntrees = 0;
+  let sumSorties = 0;
 
   for (const m of mouvements) {
+    const qty = Number(m.quantite) || 0;
     if (m.type === 'entree') {
-      totalEntrees += m.quantite;
+      sumEntrees += qty;
     } else if (m.type === 'sortie') {
-      totalSorties += m.quantite;
+      sumSorties += qty;
     }
   }
 
-  // Formule demandée : Stock actuel = stock initial + total des entrées − total des sorties
-  const stockActuel = Math.max(0, config.stockInitial + totalEntrees - totalSorties);
-  const isStockBas = config.initialSet && stockActuel <= config.seuilAlerte;
+  const stockInitial = roundGazoilLitres(config.stockInitial);
+  const totalEntrees = roundGazoilLitres(sumEntrees);
+  const totalSorties = roundGazoilLitres(sumSorties);
+  const seuilAlerte = roundGazoilLitres(config.seuilAlerte);
+
+  // Formule exacte : Stock actuel = stock initial + total des entrées − total des sorties
+  // Ne jamais masquer un stock négatif (anomalie conservée et signalée explicitement)
+  const stockActuel = roundGazoilLitres(stockInitial + totalEntrees - totalSorties);
+  const isStockNegatif = stockActuel < 0;
+  const isStockBas = (config.initialSet && stockActuel <= seuilAlerte) || isStockNegatif;
 
   return {
-    stockInitial: config.stockInitial,
+    stockInitial,
     totalEntrees,
     totalSorties,
     stockActuel,
-    seuilAlerte: config.seuilAlerte,
+    seuilAlerte,
     isStockBas,
+    isStockNegatif,
     initialSet: config.initialSet,
     commandeActive: config.commandeActive,
   };
@@ -2836,13 +2867,13 @@ export function checkAndNotifyStockBas(companyId: string): void {
         'Stock gazoil bas',
         `Stock gazoil bas : ${status.stockActuel} L (seuil : ${config.seuilAlerte} L)`
       );
-      // Marquer comme notifié
-      saveGazoilConfig(companyId, { notifiedBelowThreshold: true });
+      // Marquer comme notifié localement sans polluer la file d'attente réseau
+      saveGazoilConfig(companyId, { notifiedBelowThreshold: true }, { skipQueue: true });
     }
   } else {
     // Le stock est repassé au-dessus du seuil : réarmer la notification
     if (config.notifiedBelowThreshold) {
-      saveGazoilConfig(companyId, { notifiedBelowThreshold: false });
+      saveGazoilConfig(companyId, { notifiedBelowThreshold: false }, { skipQueue: true });
     }
   }
 }
@@ -2860,9 +2891,13 @@ export function addGazoilMouvement(
   if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
   initStorage();
 
-  const quantite = Math.round(Number(mvt.quantite) * 100) / 100;
+  const quantite = roundGazoilLitres(mvt.quantite);
   if (isNaN(quantite) || quantite <= 0) {
     return { success: false, error: 'Veuillez saisir une quantité en litres supérieure à 0.' };
+  }
+
+  if (!mvt.date || !/^\d{4}-\d{2}-\d{2}$/.test(String(mvt.date).trim())) {
+    return { success: false, error: 'Veuillez saisir une date valide.' };
   }
 
   const currentStatus = calculerStockGazoil(companyId);
@@ -2884,9 +2919,9 @@ export function addGazoilMouvement(
     id: `gz_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
     company_id: companyId,
     type: mvt.type,
-    date: mvt.date,
+    date: String(mvt.date).trim(),
     quantite,
-    engin_ou_tache: mvt.engin_ou_tache?.trim() || undefined,
+    engin_ou_tache: mvt.type === 'sortie' ? mvt.engin_ou_tache?.trim() || undefined : undefined,
     remarque: mvt.remarque?.trim() || undefined,
     timestamp: Date.now(),
   };
@@ -2909,6 +2944,70 @@ export function addGazoilMouvement(
   return { success: true, mvt: newEntry };
 }
 
+export function updateGazoilMouvement(
+  companyId: string,
+  id: string,
+  patch: {
+    type: GazoilMouvementType;
+    date: string;
+    quantite: number;
+    engin_ou_tache?: string;
+    remarque?: string;
+  }
+): { success: boolean; error?: string; mvt?: GazoilMouvement } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
+  initStorage();
+
+  const quantite = roundGazoilLitres(patch.quantite);
+  if (isNaN(quantite) || quantite <= 0) {
+    return { success: false, error: 'Veuillez saisir une quantité en litres supérieure à 0.' };
+  }
+
+  if (!patch.date || !/^\d{4}-\d{2}-\d{2}$/.test(String(patch.date).trim())) {
+    return { success: false, error: 'Veuillez saisir une date valide.' };
+  }
+
+  const raw = localStorage.getItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS);
+  const all: GazoilMouvement[] = raw ? JSON.parse(raw) : [];
+  const idx = all.findIndex((m) => m.id === id && m.company_id === companyId);
+  if (idx === -1) {
+    return { success: false, error: 'Mouvement introuvable pour cette entreprise.' };
+  }
+
+  const existing = all[idx];
+  const currentStatus = calculerStockGazoil(companyId);
+  const deltaOld = existing.type === 'entree' ? Number(existing.quantite) || 0 : -(Number(existing.quantite) || 0);
+  const stockSansAncien = roundGazoilLitres(currentStatus.stockActuel - deltaOld);
+
+  if (patch.type === 'sortie' && quantite > stockSansAncien) {
+    return {
+      success: false,
+      error: `Impossible d'enregistrer cette sortie : la quantité (${quantite} L) dépasse le stock disponible hors ce mouvement (${stockSansAncien} L).`,
+    };
+  }
+
+  const updatedEntry: GazoilMouvement = {
+    ...existing,
+    id: existing.id,
+    company_id: existing.company_id,
+    type: patch.type,
+    date: String(patch.date).trim(),
+    quantite,
+    engin_ou_tache: patch.type === 'sortie' ? patch.engin_ou_tache?.trim() || undefined : undefined,
+    remarque: patch.remarque?.trim() || undefined,
+    timestamp: existing.timestamp || Date.now(),
+  };
+
+  all[idx] = updatedEntry;
+  safeSetItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS, JSON.stringify(all));
+  addToSyncQueue('gazoil_mouvements', updatedEntry, 'upsert');
+
+  notifyListeners();
+  checkAndNotifyStockBas(companyId);
+
+  return { success: true, mvt: updatedEntry };
+}
+
 export function deleteGazoilMouvement(companyId: string, id: string): void {
   if (isCurrentUserReadOnly()) return;
   initStorage();
@@ -2926,16 +3025,26 @@ export function lancerCommandeGazoil(
   quantite: number,
   dateStr: string,
   fournisseurTel?: string
-): void {
+): { success: boolean; error?: string } {
+  if (isCurrentUserReadOnly()) return { success: false, error: READ_ONLY_ERROR_MSG };
+  const qty = roundGazoilLitres(quantite);
+  if (isNaN(qty) || qty <= 0) {
+    return {
+      success: false,
+      error: 'La quantité à commander doit être strictement supérieure à 0 L.',
+    };
+  }
+
   saveGazoilConfig(companyId, {
     commandeActive: {
       active: true,
-      quantite,
+      quantite: qty,
       date: dateStr,
       fournisseur_tel: fournisseurTel?.trim() || undefined,
       timestamp: Date.now(),
     },
   });
+  return { success: true };
 }
 
 export function cloturerCommandeGazoil(companyId: string): void {

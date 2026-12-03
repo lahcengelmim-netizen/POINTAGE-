@@ -8,6 +8,7 @@
 
 import * as XLSX from 'xlsx';
 import { supabase } from './supabaseClient';
+import { getTodayIsoDate } from '../utils/dateUtils';
 import {
   StockProduitSynthese,
   StockKPIs,
@@ -1039,7 +1040,7 @@ export function exportEtatStockExcel(produits: StockProduitSynthese[]) {
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Stock Actuel');
-  XLSX.writeFile(wb, `etat-stock-lahcen-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.writeFile(wb, `etat-stock-lahcen-${getTodayIsoDate()}.xlsx`);
 }
 
 // Export 2 : Historique des entrées et sorties
@@ -1063,7 +1064,7 @@ export function exportHistoriqueExcel(mouvements: StockMouvement[]) {
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Historique Mouvements');
-  XLSX.writeFile(wb, `historique-stock-lahcen-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.writeFile(wb, `historique-stock-lahcen-${getTodayIsoDate()}.xlsx`);
 }
 
 // Export 3 : Récapitulatif des sorties par domaine (D2 / D3 / D5 / ...)
@@ -1097,7 +1098,7 @@ export function exportSortiesParDomaineExcel(mouvements: StockMouvement[]) {
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Sorties par Domaine');
-  XLSX.writeFile(wb, `sorties-domaines-lahcen-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.writeFile(wb, `sorties-domaines-lahcen-${getTodayIsoDate()}.xlsx`);
 }
 
 // Export 4 : Récapitulatif des quantités par produit
@@ -1116,5 +1117,5 @@ export function exportSyntheseQuantitesExcel(produits: StockProduitSynthese[]) {
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Synthèse Produits');
-  XLSX.writeFile(wb, `synthese-produits-lahcen-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.writeFile(wb, `synthese-produits-lahcen-${getTodayIsoDate()}.xlsx`);
 }

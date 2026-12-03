@@ -17,3 +17,5 @@
 6. `05_contractuels_and_paiement.sql` *(`contractuels_*`, `paiement_tariffs`, `paiement_export_snapshots`, `paiement_day_overrides`)*
 7. `06_rls_shared_company_and_lecteur_readonly.sql` *(RLS activé, politiques partagées entreprise par rôle, verrou `RESTRICTIVE` lecteur avec `OR` PostgreSQL valide, publication `supabase_realtime`)*
 8. `07_postchecks_and_rollback.sql` *(audit lecture seule post-exécution + plan de retour arrière non destructif)*
+9. `08_fix_pointages_sync_and_snapshots_status.sql` *(additif/idempotent : colonnes `pointages` & `affectations`, index multi-domaines, colonne `status` `BROUILLON`/`VALIDÉE` et verrou d'immuabilité sur `paiement_export_snapshots`)*
+

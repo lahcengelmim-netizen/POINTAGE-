@@ -22,8 +22,17 @@ import {
   OuvrierDomaineAffectation,
 } from '../types';
 import * as storage from '../services/storage';
-import { syncBidirectionalAll } from '../services/globalSyncService';
-import { classifySyncError, recordSyncOutcome } from '../services/syncOutbox';
+import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import { getPermittedSyncScope, syncBidirectionalAll } from '../services/globalSyncService';
+import { syncPointageQueueToSupabase } from '../services/supabaseSync';
+import {
+  OUTBOX_KEYS,
+  classifySyncError,
+  getOutboxOpForEntity,
+  hasPendingOutboxEntity,
+  recordSyncOutcome,
+} from '../services/syncOutbox';
+import { getTodayIsoDate } from '../utils/dateUtils';
 import { generateWhatsAppRecap } from '../utils/whatsappFormatter';
 import {
   calculerPointageFinancierMatin,
@@ -35,12 +44,21 @@ import {
   deleteHeureSupplementaireServer,
 } from '../services/heuresSupplementairesService';
 
-export function getTodayIsoDate(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+export { getTodayIsoDate };
+
+export type PointWorkerSyncState =
+  | 'synced'
+  | 'pending_offline'
+  | 'pending_session'
+  | 'sync_error'
+  | 'failed_local';
+
+export interface PointWorkerResult {
+  success: boolean;
+  syncState: PointWorkerSyncState;
+  message?: string;
+  syncError?: string;
+  pointage?: Pointage;
 }
 
 export function useAgriPointage() {
@@ -307,21 +325,22 @@ export function useAgriPointage() {
 
   // Valider un numéro d'ouvrier pour pointage
   const checkWorkerByNumber = useCallback(
-    (numero: number): { valid: boolean; ouvrier?: Ouvrier; error?: string; isAlreadyPointed?: boolean; existingPointage?: Pointage } => {
+    (numero: number | string): { valid: boolean; ouvrier?: Ouvrier; error?: string; isAlreadyPointed?: boolean; existingPointage?: Pointage } => {
+      const num = Number(numero);
       // 1. L'ouvrier existe-t-il dans la liste des actifs de la société ?
-      const ouvrier = activeOuvriers.find((o) => o.numero === numero);
+      const ouvrier = activeOuvriers.find((o) => Number(o.numero) === num || String(o.numero) === String(numero));
       if (!ouvrier) {
         // Est-ce un ouvrier inactif ?
-        const inactif = allOuvriers.find((o) => o.numero === numero);
+        const inactif = allOuvriers.find((o) => Number(o.numero) === num || String(o.numero) === String(numero));
         if (inactif) {
           return {
             valid: false,
-            error: `L'ouvrier #${numero} (${inactif.nom}) est désactivé. Réactivez-le dans l'onglet Gestion.`,
+            error: `L'ouvrier #${num} (${inactif.nom}) est désactivé. Réactivez-le dans l'onglet Gestion.`,
           };
         }
         return {
           valid: false,
-          error: `Le numéro ${numero} n'existe pas dans la liste des ouvriers de cette exploitation.`,
+          error: `Le numéro ${num} n'existe pas dans la liste des ouvriers de cette exploitation.`,
         };
       }
 
@@ -333,7 +352,7 @@ export function useAgriPointage() {
           isAlreadyPointed: true,
           ouvrier,
           existingPointage: existing,
-          error: `Ouvrier #${numero} (${ouvrier.nom}) DÉJÀ POINTÉ aujourd'hui à ${existing.heure} !`,
+          error: `Ouvrier #${num} (${ouvrier.nom}) DÉJÀ POINTÉ aujourd'hui à ${existing.heure} !`,
         };
       }
 
@@ -342,15 +361,16 @@ export function useAgriPointage() {
     [activeOuvriers, allOuvriers, pointages]
   );
 
-  // Enregistrer le pointage d'un ouvrier (avec domaine optionnel ou par défaut)
+  // Enregistrer le pointage d'un ouvrier (avec confirmation réelle Supabase + suivi Outbox)
   const pointWorker = useCallback(
-    (
+    async (
       ouvrierId: string,
       tacheId: string | null = null,
       domaineId?: string,
       serreId?: string | null,
       serreNom?: string | null
-    ): { success: boolean; message?: string; pointage?: Pointage } => {
+    ): Promise<PointWorkerResult> => {
+      const user = storage.getCurrentUser();
       const res = storage.addPointage(
         effectiveCompanyId,
         ouvrierId,
@@ -358,13 +378,144 @@ export function useAgriPointage() {
         tacheId,
         domaineId || defaultDomaineId,
         serreId,
-        serreNom
+        serreNom,
+        user && user.id !== 'usr_guest'
+          ? {
+              created_by_id: user.id,
+              created_by_nom: user.nom || user.username,
+              created_by_role: user.role,
+              source_role: user.role,
+            }
+          : undefined
       );
-      if (res.success && res.pointage) {
-        triggerUnifiedBackgroundSync('pointages');
-        return { success: true, message: 'Pointage enregistré avec succès !', pointage: res.pointage };
+
+      if (!res.success || !res.pointage) {
+        return {
+          success: false,
+          syncState: 'failed_local',
+          message: res.error || "Erreur lors de l'enregistrement.",
+        };
       }
-      return { success: false, message: res.error || 'Erreur lors de l\'enregistrement.' };
+
+      const savedPointage = res.pointage;
+      setUpdateTick((t) => t + 1);
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return {
+          success: true,
+          syncState: 'pending_offline',
+          syncError: 'Réseau indisponible : conservé localement et dans la file Outbox.',
+          message: 'Enregistré localement — Synchronisation en attente (hors ligne).',
+          pointage: savedPointage,
+        };
+      }
+
+      if (!isSupabaseConfigured) {
+        return {
+          success: true,
+          syncState: 'sync_error',
+          syncError: 'Configuration Supabase absente (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).',
+          message: 'Enregistré localement — Configuration Supabase manquante.',
+          pointage: savedPointage,
+        };
+      }
+
+      try {
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        if (sessionErr || !sessionData?.session) {
+          return {
+            success: true,
+            syncState: 'pending_session',
+            syncError:
+              sessionErr?.message ||
+              'Session Supabase absente ou expirée. Reconnectez-vous pour synchroniser.',
+            message: 'Enregistré localement — Session Supabase requise.',
+            pointage: savedPointage,
+          };
+        }
+
+        const scope = getPermittedSyncScope(user && user.id !== 'usr_guest' ? user : null);
+        const pushRes = await syncPointageQueueToSupabase({
+          client: supabase,
+          skipSessionCheck: true,
+          allowedTables:
+            scope.allowedCorePushTables.size > 0
+              ? scope.allowedCorePushTables
+              : new Set(['ouvriers', 'taches', 'domaines', 'serres', 'pointages', 'affectations', 'tache_serres']),
+          force: true,
+        });
+
+        const stillPending = hasPendingOutboxEntity(
+          OUTBOX_KEYS.POINTAGE,
+          'pointages',
+          savedPointage.id
+        );
+        const pendingOp = getOutboxOpForEntity(
+          OUTBOX_KEYS.POINTAGE,
+          'pointages',
+          savedPointage.id
+        );
+
+        if (!stillPending && pushRes.errors.length === 0) {
+          recordSyncOutcome({
+            errors: [],
+            succeeded: true,
+            syncedAt: new Date().toISOString(),
+          });
+          setUpdateTick((t) => t + 1);
+          triggerUnifiedBackgroundSync('pointages');
+          return {
+            success: true,
+            syncState: 'synced',
+            message: 'Pointage synchronisé et confirmé par Supabase.',
+            pointage: savedPointage,
+          };
+        }
+
+        const errDetail =
+          pendingOp?.lastError ||
+          pushRes.errors.map((e) => e.error).join(' | ') ||
+          'Pointage conservé dans la file Outbox en attente de confirmation serveur.';
+
+        const classifiedList = pushRes.errors.map(
+          (e) =>
+            e.classified ||
+            classifySyncError(e.error, {
+              module: 'pointage',
+              table: e.table,
+              entityId: e.entityId,
+            })
+        );
+        if (classifiedList.length > 0) {
+          recordSyncOutcome({ errors: classifiedList, succeeded: false });
+        }
+        setUpdateTick((t) => t + 1);
+
+        return {
+          success: true,
+          syncState: 'sync_error',
+          syncError: errDetail,
+          message: errDetail,
+          pointage: savedPointage,
+        };
+      } catch (err: any) {
+        const classified = classifySyncError(err, {
+          module: 'pointage',
+          table: 'pointages',
+          entityId: savedPointage.id,
+        });
+        recordSyncOutcome({ errors: [classified], succeeded: false });
+        const isOfflineErr =
+          (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+          classified.code === 'NETWORK_ERROR';
+        return {
+          success: true,
+          syncState: isOfflineErr ? 'pending_offline' : 'sync_error',
+          syncError: classified.message,
+          message: classified.message,
+          pointage: savedPointage,
+        };
+      }
     },
     [effectiveCompanyId, selectedDate, defaultDomaineId, triggerUnifiedBackgroundSync]
   );
@@ -475,6 +626,7 @@ export function useAgriPointage() {
         tache_id: updates.tacheId,
         domaine_id: updates.domaineId,
       });
+      setUpdateTick((t) => t + 1);
       triggerUnifiedBackgroundSync('pointages');
     },
     [triggerUnifiedBackgroundSync]
@@ -483,6 +635,7 @@ export function useAgriPointage() {
   // Modifier la tâche d'un pointage existant (rétro-compatibilité)
   const updateTask = useCallback((pointageId: string, tacheId: string | null) => {
     storage.updatePointageTache(pointageId, tacheId);
+    setUpdateTick((t) => t + 1);
     triggerUnifiedBackgroundSync('pointages');
   }, [triggerUnifiedBackgroundSync]);
 
@@ -520,6 +673,7 @@ export function useAgriPointage() {
   // Annuler / supprimer un pointage (en cas d'erreur de frappe)
   const removePointage = useCallback((pointageId: string) => {
     storage.deletePointage(pointageId);
+    setUpdateTick((t) => t + 1);
     triggerUnifiedBackgroundSync('pointages');
   }, [triggerUnifiedBackgroundSync]);
 
@@ -528,7 +682,10 @@ export function useAgriPointage() {
     (ouvrierId: string, date?: string) => {
       const targetDate = date || selectedDate;
       const res = storage.passerPointageEnAbsent(effectiveCompanyId, ouvrierId, targetDate);
-      if (res.success) triggerUnifiedBackgroundSync('pointages');
+      if (res.success) {
+        setUpdateTick((t) => t + 1);
+        triggerUnifiedBackgroundSync('pointages');
+      }
       return res;
     },
     [effectiveCompanyId, selectedDate, triggerUnifiedBackgroundSync]
@@ -544,7 +701,10 @@ export function useAgriPointage() {
         targetDate,
         domaineId || defaultDomaineId
       );
-      if (res.success) triggerUnifiedBackgroundSync('pointages');
+      if (res.success) {
+        setUpdateTick((t) => t + 1);
+        triggerUnifiedBackgroundSync('pointages');
+      }
       return res;
     },
     [effectiveCompanyId, selectedDate, defaultDomaineId, triggerUnifiedBackgroundSync]
@@ -554,6 +714,7 @@ export function useAgriPointage() {
   const changerDomaine = useCallback(
     (pointageId: string, newDomaineId: string) => {
       storage.updatePointageDomaine(pointageId, newDomaineId);
+      setUpdateTick((t) => t + 1);
       triggerUnifiedBackgroundSync('pointages');
     },
     [triggerUnifiedBackgroundSync]
@@ -570,19 +731,20 @@ export function useAgriPointage() {
 
   // Valider un ouvrier pour les heures supplémentaires
   const checkWorkerForHeuresSupp = useCallback(
-    (numero: number): { valid: boolean; ouvrier?: Ouvrier; error?: string; existingEntries?: HeureSupplementaire[] } => {
-      const ouvrier = activeOuvriers.find((o) => o.numero === numero);
+    (numero: number | string): { valid: boolean; ouvrier?: Ouvrier; error?: string; existingEntries?: HeureSupplementaire[] } => {
+      const num = Number(numero);
+      const ouvrier = activeOuvriers.find((o) => Number(o.numero) === num || String(o.numero) === String(numero));
       if (!ouvrier) {
-        const inactif = allOuvriers.find((o) => o.numero === numero);
+        const inactif = allOuvriers.find((o) => Number(o.numero) === num || String(o.numero) === String(numero));
         if (inactif) {
           return {
             valid: false,
-            error: `L'ouvrier #${numero} (${inactif.nom}) est désactivé.`,
+            error: `L'ouvrier #${num} (${inactif.nom}) est désactivé.`,
           };
         }
         return {
           valid: false,
-          error: `Le numéro ${numero} n'existe pas dans la liste des ouvriers.`,
+          error: `Le numéro ${num} n'existe pas dans la liste des ouvriers.`,
         };
       }
 
@@ -765,6 +927,24 @@ export function useAgriPointage() {
     [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
 
+  const updateGazoilMouvement = useCallback(
+    (
+      id: string,
+      patch: {
+        type: GazoilMouvementType;
+        date: string;
+        quantite: number;
+        engin_ou_tache?: string;
+        remarque?: string;
+      }
+    ) => {
+      const res = storage.updateGazoilMouvement(effectiveCompanyId, id, patch);
+      if (res.success) triggerUnifiedBackgroundSync('gazoil');
+      return res;
+    },
+    [effectiveCompanyId, triggerUnifiedBackgroundSync]
+  );
+
   const deleteGazoilMouvement = useCallback(
     (id: string) => {
       storage.deleteGazoilMouvement(effectiveCompanyId, id);
@@ -775,8 +955,9 @@ export function useAgriPointage() {
 
   const lancerCommandeGazoil = useCallback(
     (quantite: number, dateStr: string, tel?: string) => {
-      storage.lancerCommandeGazoil(effectiveCompanyId, quantite, dateStr, tel);
-      triggerUnifiedBackgroundSync('gazoil');
+      const res = storage.lancerCommandeGazoil(effectiveCompanyId, quantite, dateStr, tel);
+      if (res.success) triggerUnifiedBackgroundSync('gazoil');
+      return res;
     },
     [effectiveCompanyId, triggerUnifiedBackgroundSync]
   );
@@ -785,6 +966,11 @@ export function useAgriPointage() {
     storage.cloturerCommandeGazoil(effectiveCompanyId);
     triggerUnifiedBackgroundSync('gazoil');
   }, [effectiveCompanyId, triggerUnifiedBackgroundSync]);
+
+  const refreshGazoilLocal = useCallback(() => {
+    storage.initStorage();
+    setUpdateTick((t) => t + 1);
+  }, []);
 
   const users = useMemo(() => {
     void updateTick;
@@ -959,9 +1145,11 @@ export function useAgriPointage() {
     setStockInitialGazoil,
     setSeuilAlerteGazoil,
     addGazoilMouvement,
+    updateGazoilMouvement,
     deleteGazoilMouvement,
     lancerCommandeGazoil,
     cloturerCommandeGazoil,
+    refreshGazoilLocal,
     // Stockage & Quota
     storageQuotaError: storage.getStorageQuotaError(),
     clearStorageQuotaError: storage.clearStorageQuotaError,

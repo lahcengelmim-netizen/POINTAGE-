@@ -4,6 +4,9 @@ import App from './App.tsx';
 import './index.css';
 import { UserProvider } from './context/UserContext';
 import { SecureRecoveryView } from './components/SecureRecoveryView';
+import { initControlledPwaUpdater } from './utils/pwaUpdateManager';
+
+initControlledPwaUpdater();
 
 function isRecoveryModeRequested(): boolean {
   if (typeof window === 'undefined') return false;
