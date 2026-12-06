@@ -227,6 +227,7 @@ export interface GazoilMouvement {
   engin_ou_tache?: string; // Tracteur, pompe, groupe, etc.
   remarque?: string;
   timestamp: number;
+  updated_at?: string;
 }
 
 export interface GazoilCommande {
@@ -243,6 +244,7 @@ export interface GazoilConfig {
   seuilAlerte: number; // Par défaut 20 L
   commandeActive: GazoilCommande | null;
   notifiedBelowThreshold?: boolean; // Pour n'envoyer qu'une notification par passage sous le seuil
+  updated_at?: string;
 }
 
 // ------------------------- MULTI-COMPTES & RÔLES -------------------------

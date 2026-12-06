@@ -38,6 +38,7 @@ import {
   migrateLegacySyncQueue,
   mergeCollectionWithConflictLog,
   addDeleteTombstone,
+  extractTimestampMs,
 } from './syncOutbox';
 
 export const STORAGE_KEYS = {
@@ -114,7 +115,7 @@ function resolveEntityId(table: string, data: any): string {
   if (table === 'tache_serres') {
     return `${data.company_id || ''}__${data.date || ''}__${data.tache_id || ''}`;
   }
-  if (table === 'gazoil_config' && data.company_id) {
+  if ((table === 'gazoil_config' || table === 'gazoil_configs') && data.company_id) {
     return `gz_cfg_${data.company_id}`;
   }
   return '';
@@ -2759,11 +2760,27 @@ export function saveGazoilConfig(
     const raw = localStorage.getItem(STORAGE_KEYS.GAZOIL_CONFIG);
     const map = raw ? JSON.parse(raw) : {};
     const current = map[companyId] || { ...DEFAULT_GAZOIL_CONFIG };
-    const updated: GazoilConfig = { ...current, ...partial };
+    const updatedAt = options?.skipQueue
+      ? partial.updated_at || current.updated_at
+      : new Date().toISOString();
+    const updated: GazoilConfig = {
+      ...current,
+      ...partial,
+      ...(updatedAt ? { updated_at: updatedAt } : {}),
+    };
     map[companyId] = updated;
     safeSetItem(STORAGE_KEYS.GAZOIL_CONFIG, JSON.stringify(map));
     if (!options?.skipQueue) {
-      addToSyncQueue('gazoil_config', { id: `gz_cfg_${companyId}`, company_id: companyId, ...updated, updated_at: new Date().toISOString() }, 'upsert');
+      addToSyncQueue(
+        'gazoil_config',
+        {
+          id: `gz_cfg_${companyId}`,
+          company_id: companyId,
+          ...updated,
+          updated_at: updatedAt || new Date().toISOString(),
+        },
+        'upsert'
+      );
     }
     notifyListeners();
     return updated;
@@ -2924,6 +2941,7 @@ export function addGazoilMouvement(
     engin_ou_tache: mvt.type === 'sortie' ? mvt.engin_ou_tache?.trim() || undefined : undefined,
     remarque: mvt.remarque?.trim() || undefined,
     timestamp: Date.now(),
+    updated_at: new Date().toISOString(),
   };
 
   all.push(newEntry);
@@ -2996,6 +3014,7 @@ export function updateGazoilMouvement(
     engin_ou_tache: patch.type === 'sortie' ? patch.engin_ou_tache?.trim() || undefined : undefined,
     remarque: patch.remarque?.trim() || undefined,
     timestamp: existing.timestamp || Date.now(),
+    updated_at: new Date().toISOString(),
   };
 
   all[idx] = updatedEntry;
@@ -3286,6 +3305,12 @@ export function exportBackupJSON(): string {
   const contractuelsOuvriers = JSON.parse(localStorage.getItem('agripointage_contractuels_ouvriers_v1') || '[]');
   const contractuelsPointages = JSON.parse(localStorage.getItem('agripointage_contractuels_pointages_v1') || '[]');
   const contractuelsActivites = JSON.parse(localStorage.getItem('agripointage_contractuels_activites_v1') || '[]');
+  const paiementTariffs = JSON.parse(localStorage.getItem('agripointage_paiement_tariffs_v1') || '{}');
+  const paiementExportsHistory = JSON.parse(localStorage.getItem('agripointage_paiement_exports_history_v1') || '[]');
+  const paiementHoursOverrides = JSON.parse(localStorage.getItem('agripointage_paiement_hours_overrides_v1') || '{}');
+  const paiementVarietyOverrides = JSON.parse(localStorage.getItem('agripointage_paiement_variety_overrides_v1') || '{}');
+  const paiementManualAmounts = JSON.parse(localStorage.getItem('agripointage_paiement_manual_amounts_v1') || '{}');
+  const remunerationOverrides = JSON.parse(localStorage.getItem('agripointage_remuneration_overrides_v1') || '{}');
 
   const data = {
     app: 'Lahcen Pointeur',
@@ -3331,6 +3356,12 @@ export function exportBackupJSON(): string {
     contractuelsOuvriers,
     contractuelsPointages,
     contractuelsActivites,
+    paiementTariffs,
+    paiementExportsHistory,
+    paiementHoursOverrides,
+    paiementVarietyOverrides,
+    paiementManualAmounts,
+    remunerationOverrides,
     lastBackupDate: now,
   };
   notifyListeners();
@@ -3387,6 +3418,12 @@ export function importBackupJSON(jsonStr: string): {
   for (const key of Object.values(STORAGE_KEYS)) {
     snapshot[key] = localStorage.getItem(key);
   }
+  snapshot['agripointage_paiement_tariffs_v1'] = localStorage.getItem('agripointage_paiement_tariffs_v1');
+  snapshot['agripointage_paiement_exports_history_v1'] = localStorage.getItem('agripointage_paiement_exports_history_v1');
+  snapshot['agripointage_paiement_hours_overrides_v1'] = localStorage.getItem('agripointage_paiement_hours_overrides_v1');
+  snapshot['agripointage_paiement_variety_overrides_v1'] = localStorage.getItem('agripointage_paiement_variety_overrides_v1');
+  snapshot['agripointage_paiement_manual_amounts_v1'] = localStorage.getItem('agripointage_paiement_manual_amounts_v1');
+  snapshot['agripointage_remuneration_overrides_v1'] = localStorage.getItem('agripointage_remuneration_overrides_v1');
 
   try {
     // 3. Écriture atomique avec safeSetItem
@@ -3413,6 +3450,12 @@ export function importBackupJSON(jsonStr: string): {
     if (data.contractuelsOuvriers !== undefined) safeSetItem('agripointage_contractuels_ouvriers_v1', JSON.stringify(data.contractuelsOuvriers));
     if (data.contractuelsPointages !== undefined) safeSetItem('agripointage_contractuels_pointages_v1', JSON.stringify(data.contractuelsPointages));
     if (data.contractuelsActivites !== undefined) safeSetItem('agripointage_contractuels_activites_v1', JSON.stringify(data.contractuelsActivites));
+    if (data.paiementTariffs !== undefined) safeSetItem('agripointage_paiement_tariffs_v1', JSON.stringify(data.paiementTariffs));
+    if (data.paiementExportsHistory !== undefined) safeSetItem('agripointage_paiement_exports_history_v1', JSON.stringify(data.paiementExportsHistory));
+    if (data.paiementHoursOverrides !== undefined) safeSetItem('agripointage_paiement_hours_overrides_v1', JSON.stringify(data.paiementHoursOverrides));
+    if (data.paiementVarietyOverrides !== undefined) safeSetItem('agripointage_paiement_variety_overrides_v1', JSON.stringify(data.paiementVarietyOverrides));
+    if (data.paiementManualAmounts !== undefined) safeSetItem('agripointage_paiement_manual_amounts_v1', JSON.stringify(data.paiementManualAmounts));
+    if (data.remunerationOverrides !== undefined) safeSetItem('agripointage_remuneration_overrides_v1', JSON.stringify(data.remunerationOverrides));
     if (data.lastBackupDate !== undefined && typeof data.lastBackupDate === 'string') {
       safeSetItem(STORAGE_KEYS.LAST_BACKUP_DATE, data.lastBackupDate);
     } else {
@@ -4467,55 +4510,187 @@ export function reconcileRecoltesFromRemote(companyId: string, remoteEntries: Re
   notifyListeners();
 }
 
+const GAZOIL_SYNCED_IDS_KEY = 'agripointage_gazoil_synced_ids_v1';
+
+function readSyncedGazoilIds(companyId: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(GAZOIL_SYNCED_IDS_KEY);
+    const map: Record<string, string[]> = raw ? JSON.parse(raw) : {};
+    const list = map?.[companyId];
+    return new Set(Array.isArray(list) ? list.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeSyncedGazoilIds(companyId: string, ids: Set<string>): void {
+  try {
+    const raw = localStorage.getItem(GAZOIL_SYNCED_IDS_KEY);
+    const map: Record<string, string[]> = raw ? JSON.parse(raw) : {};
+    map[companyId] = Array.from(ids);
+    safeSetItem(GAZOIL_SYNCED_IDS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getSyncedGazoilMouvementIds(companyId: string): Set<string> {
+  return readSyncedGazoilIds(companyId);
+}
+
+export function markGazoilMouvementsSynced(companyId: string, ids: Iterable<string>): void {
+  if (!companyId) return;
+  const set = readSyncedGazoilIds(companyId);
+  let changed = false;
+  for (const id of ids) {
+    if (id && !set.has(String(id))) {
+      set.add(String(id));
+      changed = true;
+    }
+  }
+  if (changed) writeSyncedGazoilIds(companyId, set);
+}
+
+export function unmarkGazoilMouvementSynced(companyId: string, ids: Iterable<string>): void {
+  if (!companyId) return;
+  const set = readSyncedGazoilIds(companyId);
+  let changed = false;
+  for (const id of ids) {
+    if (id && set.delete(String(id))) {
+      changed = true;
+    }
+  }
+  if (changed) writeSyncedGazoilIds(companyId, set);
+}
+
 export function reconcileGazoilConfigFromRemote(companyId: string, remoteConfig: any): void {
   if (!remoteConfig || typeof remoteConfig !== 'object') return;
-  const pending = getOutboxOps(OUTBOX_KEYS.GAZOIL).some(
-    (op) => op.table === 'gazoil_config' && op.companyId === companyId
+  const pendingOp = getOutboxOps(OUTBOX_KEYS.GAZOIL).find(
+    (op) =>
+      (op.table === 'gazoil_config' || op.table === 'gazoil_configs') &&
+      (op.companyId === companyId ||
+        op.entityId === companyId ||
+        op.entityId === `gz_cfg_${companyId}`)
   );
-  if (pending) return;
+
+  const localConfig = getGazoilConfig(companyId);
+  const remoteTs = extractTimestampMs(remoteConfig);
+  const localTs = extractTimestampMs(localConfig);
+
+  if (pendingOp) {
+    const pendingTs = Math.max(localTs, Number(pendingOp.updatedAt || 0));
+    if (!(remoteTs > pendingTs && pendingTs > 0)) {
+      return;
+    }
+  } else if (localTs > 0 && remoteTs > 0 && localTs > remoteTs) {
+    return;
+  }
+
+  const rawStockInitial = Number(
+    remoteConfig.stockInitial ?? remoteConfig.stock_initial ?? DEFAULT_GAZOIL_CONFIG.stockInitial
+  );
+  const rawSeuil = Number(
+    remoteConfig.seuilAlerte ?? remoteConfig.seuil_alerte ?? DEFAULT_GAZOIL_CONFIG.seuilAlerte
+  );
 
   const normalized: Partial<GazoilConfig> = {
-    stockInitial:
-      remoteConfig.stockInitial ?? remoteConfig.stock_initial ?? DEFAULT_GAZOIL_CONFIG.stockInitial,
-    initialSet:
-      remoteConfig.initialSet ?? remoteConfig.initial_set ?? DEFAULT_GAZOIL_CONFIG.initialSet,
-    seuilAlerte:
-      remoteConfig.seuilAlerte ?? remoteConfig.seuil_alerte ?? DEFAULT_GAZOIL_CONFIG.seuilAlerte,
+    stockInitial: Number.isFinite(rawStockInitial)
+      ? roundGazoilLitres(rawStockInitial)
+      : DEFAULT_GAZOIL_CONFIG.stockInitial,
+    initialSet: Boolean(
+      remoteConfig.initialSet ?? remoteConfig.initial_set ?? DEFAULT_GAZOIL_CONFIG.initialSet
+    ),
+    seuilAlerte: Number.isFinite(rawSeuil)
+      ? roundGazoilLitres(rawSeuil)
+      : DEFAULT_GAZOIL_CONFIG.seuilAlerte,
     commandeActive:
       remoteConfig.commandeActive !== undefined
         ? remoteConfig.commandeActive
         : remoteConfig.commande_active ?? null,
-    notifiedBelowThreshold:
-      remoteConfig.notifiedBelowThreshold ?? remoteConfig.notified_below_threshold ?? false,
+    notifiedBelowThreshold: Boolean(
+      remoteConfig.notifiedBelowThreshold ?? remoteConfig.notified_below_threshold ?? false
+    ),
+    updated_at: remoteConfig.updated_at || remoteConfig.updatedAt || undefined,
   };
   saveGazoilConfig(companyId, normalized, { skipQueue: true });
 }
 
 export function reconcileGazoilMouvementsFromRemote(
   companyId: string,
-  remoteMouvements: GazoilMouvement[]
+  remoteMouvements: GazoilMouvement[],
+  options?: { isAuthoritativeSnapshot?: boolean }
 ): void {
-  if (!Array.isArray(remoteMouvements) || remoteMouvements.length === 0) return;
+  if (!Array.isArray(remoteMouvements)) return;
+  if (remoteMouvements.length === 0 && !options?.isAuthoritativeSnapshot) return;
+
   initStorage();
   const raw = localStorage.getItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS);
   const allLocal: GazoilMouvement[] = raw ? JSON.parse(raw) : [];
   const otherCompanies = allLocal.filter((m) => m.company_id !== companyId);
   const companyLocal = allLocal.filter((m) => m.company_id === companyId);
 
+  const normalizedRemote = remoteMouvements
+    .filter((m) => m && m.id && (!m.company_id || m.company_id === companyId))
+    .map((m) => ({
+      ...m,
+      company_id: m.company_id || companyId,
+      quantite: roundGazoilLitres(Number((m as any).quantite ?? (m as any).litres ?? 0)),
+      remarque: m.remarque ?? (m as any).commentaire ?? undefined,
+      timestamp: Number(m.timestamp) || Date.now(),
+    }));
+
+  const syncedIds = readSyncedGazoilIds(companyId);
+  if (normalizedRemote.length === 0 && syncedIds.size === 0) {
+    // Aucune donnée distante ET rien n'avait été synchronisé auparavant : ne jamais détruire les données locales
+    return;
+  }
+
   const mergedCompany = mergeCollectionWithConflictLog<GazoilMouvement>({
     table: 'gazoil_mouvements',
     queueKey: OUTBOX_KEYS.GAZOIL,
     localItems: companyLocal,
-    remoteItems: remoteMouvements
-      .filter((m) => !m.company_id || m.company_id === companyId)
-      .map((m) => ({ ...m, company_id: m.company_id || companyId })),
+    remoteItems: normalizedRemote,
     getId: (m) => m.id,
     getCompanyId: (m) => m.company_id,
     scopedCompanyId: companyId,
     preserveLocalNotInRemote: true,
-  }).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  });
 
-  safeSetItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS, JSON.stringify([...otherCompanies, ...mergedCompany]));
+  const remoteIdSet = new Set(normalizedRemote.map((m) => String(m.id)));
+  const pendingUpsertIds = new Set(
+    getOutboxOps(OUTBOX_KEYS.GAZOIL)
+      .filter((op) => op.table === 'gazoil_mouvements' && op.action !== 'delete')
+      .map((op) => String(op.entityId))
+  );
+
+  // Propagation sûre des suppressions distantes :
+  // Ne supprimer localement que les mouvements déjà connus comme synchronisés avec Supabase
+  // qui ont disparu de la réponse distante autoritaire et ne sont pas en attente d'envoi.
+  const finalCompany = options?.isAuthoritativeSnapshot
+    ? mergedCompany.filter((m) => {
+        const id = String(m.id);
+        if (remoteIdSet.has(id) || pendingUpsertIds.has(id)) return true;
+        if (syncedIds.has(id)) {
+          syncedIds.delete(id);
+          return false;
+        }
+        return true;
+      })
+    : mergedCompany;
+
+  for (const id of remoteIdSet) {
+    syncedIds.add(id);
+  }
+  writeSyncedGazoilIds(companyId, syncedIds);
+
+  finalCompany.sort((a, b) => {
+    const dateCmp = String(b.date || '').localeCompare(String(a.date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    return (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0);
+  });
+
+  safeSetItem(STORAGE_KEYS.GAZOIL_MOUVEMENTS, JSON.stringify([...otherCompanies, ...finalCompany]));
+  markRemoteHydrated('gazoil_mouvements', companyId);
   notifyListeners();
 }
 

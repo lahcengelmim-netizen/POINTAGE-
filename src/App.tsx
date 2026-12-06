@@ -28,6 +28,7 @@ import { SupplementairesAdminModule } from './components/Supplementaires/Supplem
 import { ContractuellesModule } from './components/Contractuelles/ContractuellesModule';
 import { CaporalContractuelWorkspace } from './components/CaporalContractuel/CaporalContractuelWorkspace';
 import { ExportPaiementView } from './components/ExportPaiementView';
+import { ContratsCDDModule } from './components/ContratsCDDModule';
 import { useUser } from './context/UserContext';
 import { getPermittedSyncScope, syncBidirectionalAll } from './services/globalSyncService';
 import { subscribeCoreRealtime } from './services/supabaseSync';
@@ -189,10 +190,10 @@ export default function App() {
     });
   }, []);
 
-  const handleManualSync = async (force = true) => {
-    if (!user || !currentCompany?.id) return;
+  const handleManualSyncReport = async (force = true) => {
+    if (!user || !currentCompany?.id) return null;
     try {
-      await syncBidirectionalAll({
+      return await syncBidirectionalAll({
         companyId: currentCompany.id,
         user: activeUser,
         dateIso: selectedDate,
@@ -200,7 +201,12 @@ export default function App() {
       });
     } catch (err) {
       console.warn('[App] Échec synchronisation manuelle:', err);
+      return null;
     }
+  };
+
+  const handleManualSync = async (force = true): Promise<void> => {
+    await handleManualSyncReport(force);
   };
 
   // Synchronisation bidirectionnelle globale (session, reconnexion réseau, retour premier plan, temps réel)
@@ -768,7 +774,17 @@ export default function App() {
                 onLancerCommande={lancerCommandeGazoil}
                 onCloturerCommande={cloturerCommandeGazoil}
                 onRefreshLocal={refreshGazoilLocal}
+                onSyncCloud={() => handleManualSyncReport(true)}
                 pendingGazoilCount={syncSnapshot.pendingByQueue?.gazoil || 0}
+                gazoilSyncError={
+                  syncSnapshot.errors?.find(
+                    (e) =>
+                      String(e.table || '').includes('gazoil') ||
+                      String(e.module || '').includes('gazoil') ||
+                      e.code === 'SUPABASE_UNCONFIGURED' ||
+                      e.code === 'SESSION_MISSING'
+                  )?.message || null
+                }
                 onOpenGestion={() => setActiveScreen('gestion')}
                 isReadOnly={isReadOnly}
               />
@@ -821,8 +837,13 @@ export default function App() {
                 onSetDefaultDomaineId={setDefaultDomaineId}
                 selectedDate={selectedDate}
                 onSelectDate={setSelectedDate}
+                onNavigateCDD={() => setActiveScreen('contrats_cdd')}
               />
             )
+          )}
+
+          {activeScreen === 'contrats_cdd' && (
+            <ContratsCDDModule />
           )}
 
           {/* Accès direct sécurisé à l'outil de sauvetage intégral (masqué pour caporal_contractuel) */}

@@ -87,7 +87,12 @@ interface SuiviGazoilProps {
   ) => { success: boolean; error?: string } | void;
   onCloturerCommande: () => void;
   onRefreshLocal?: () => void;
+  onSyncCloud?: () => Promise<{
+    errors?: Array<{ module: string; error: string }>;
+    pendingCounts?: Record<string, number>;
+  } | null>;
   pendingGazoilCount?: number;
+  gazoilSyncError?: string | null;
   onOpenGestion?: () => void;
   isReadOnly?: boolean;
 }
@@ -119,7 +124,9 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
   onLancerCommande,
   onCloturerCommande,
   onRefreshLocal,
+  onSyncCloud,
   pendingGazoilCount = 0,
+  gazoilSyncError = null,
   isReadOnly = false,
 }) => {
   // Modale Stock Initial & Seuil
@@ -162,6 +169,7 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
   const [lastLocalRefreshAt, setLastLocalRefreshAt] = useState<string>(() =>
     formatTimeHHMMSS(new Date())
   );
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
 
   const showBanner = (type: 'success' | 'error', text: string) => {
     setStatusBanner({ type, text });
@@ -237,14 +245,56 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
     [mouvements, historyFilter]
   );
 
-  // Actualisation locale explicite
-  const handleRefreshLocal = () => {
+  // Actualisation locale + synchronisation bidirectionnelle Supabase
+  const handleRefreshLocal = async () => {
     onRefreshLocal?.();
     setLastLocalRefreshAt(formatTimeHHMMSS(new Date()));
-    showBanner(
-      'success',
-      `Données locales actualisées (${mouvements.length} mouvement${mouvements.length > 1 ? 's' : ''}).`
-    );
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showBanner(
+        'error',
+        `Hors connexion : ${mouvements.length} mouvement(s) conservé(s) localement.`
+      );
+      return;
+    }
+
+    if (!onSyncCloud) {
+      showBanner(
+        'success',
+        `Données locales actualisées (${mouvements.length} mouvement${mouvements.length > 1 ? 's' : ''}).`
+      );
+      return;
+    }
+
+    setIsSyncingCloud(true);
+    try {
+      const report = await onSyncCloud();
+      onRefreshLocal?.();
+      setLastLocalRefreshAt(formatTimeHHMMSS(new Date()));
+
+      const gazoilErr = report?.errors?.find(
+        (e) =>
+          e.module.includes('gazoil') ||
+          e.module === 'supabase' ||
+          e.module === 'auth'
+      );
+      const pendingAfter = report?.pendingCounts?.gazoil ?? pendingGazoilCount;
+
+      if (gazoilErr) {
+        showBanner('error', `Synchro Supabase impossible : ${gazoilErr.error}`);
+      } else if (pendingAfter > 0) {
+        showBanner(
+          'error',
+          `${pendingAfter} opération(s) Gazoil encore en attente d’envoi vers Supabase.`
+        );
+      } else {
+        showBanner('success', 'Données Gazoil synchronisées avec Supabase.');
+      }
+    } catch {
+      showBanner('error', 'Échec de synchronisation Gazoil avec Supabase.');
+    } finally {
+      setIsSyncingCloud(false);
+    }
   };
 
   // Validation Stock Initial + Seuil d'alerte
@@ -477,28 +527,35 @@ export const SuiviGazoil: React.FC<SuiviGazoilProps> = ({
 
   return (
     <div className="space-y-3 pb-24">
-      {/* BARRE D'ÉTAT LOCALE + BOUTON ACTUALISER */}
+      {/* BARRE D'ÉTAT LOCALE + SYNCHRO SUPABASE + BOUTON ACTUALISER */}
       <div className="bg-white border border-slate-200 rounded-2xl px-3 py-2 shadow-2xs flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-black text-slate-800 truncate">
-            Données locales : {mouvements.length} mouvement{mouvements.length > 1 ? 's' : ''}
+            Données : {mouvements.length} mouvement{mouvements.length > 1 ? 's' : ''}
             {pendingGazoilCount > 0 && (
               <span className="ml-1.5 text-amber-700 font-bold">
                 • {pendingGazoilCount} en attente de synchro
               </span>
             )}
           </div>
-          <div className="text-[10px] text-slate-500">
-            Actualisé à {lastLocalRefreshAt} • Stockage local conservé
+          <div className="text-[10px] text-slate-500 truncate">
+            {gazoilSyncError ? (
+              <span className="text-rose-700 font-bold">{gazoilSyncError}</span>
+            ) : (
+              `Actualisé à ${lastLocalRefreshAt} • Stockage local conservé`
+            )}
           </div>
         </div>
         <button
           type="button"
           onClick={handleRefreshLocal}
-          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black text-[11px] transition active:scale-95 cursor-pointer"
+          disabled={isSyncingCloud}
+          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-black text-[11px] transition active:scale-95 cursor-pointer"
         >
-          <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Actualiser</span>
+          <RefreshCw
+            className={`w-3.5 h-3.5 text-emerald-400 ${isSyncingCloud ? 'animate-spin' : ''}`}
+          />
+          <span>{isSyncingCloud ? 'Synchro...' : 'Actualiser'}</span>
         </button>
       </div>
 

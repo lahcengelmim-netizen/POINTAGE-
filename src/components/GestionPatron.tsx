@@ -25,6 +25,7 @@ import {
   Phone,
   Power,
   FileSpreadsheet,
+  FileText,
   Fuel,
   MapPin,
   ArrowUp,
@@ -63,6 +64,7 @@ interface GestionPatronProps {
   onSetDefaultDomaineId?: (id: string) => void;
   selectedDate: string;
   onSelectDate: (date: string) => void;
+  onNavigateCDD?: () => void;
 }
 
 export const GestionPatron: React.FC<GestionPatronProps> = ({
@@ -79,6 +81,7 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
   onSetDefaultDomaineId,
   selectedDate,
   onSelectDate,
+  onNavigateCDD,
 }) => {
   const { user, isReadOnly } = useUser();
   const triggerGestionSync = (context: string) => {
@@ -727,6 +730,33 @@ export const GestionPatron: React.FC<GestionPatronProps> = ({
           Exporter ➔
         </span>
       </button>
+
+      {/* Bouton module Rédaction des Contrats CDD — Best Harvest */}
+      {onNavigateCDD && (
+        <button
+          type="button"
+          onClick={onNavigateCDD}
+          className="w-full bg-gradient-to-r from-blue-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 text-white p-3.5 rounded-2xl shadow-md flex items-center justify-between transition cursor-pointer active:scale-[0.99] border border-blue-500/40"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-white/20 text-white flex items-center justify-center shrink-0">
+              <FileText className="w-5 h-5 text-amber-300" />
+            </div>
+            <div className="text-left">
+              <div className="text-sm font-black flex items-center gap-1.5">
+                <span>Rédaction des Contrats CDD</span>
+                <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.2 rounded font-bold">Best Harvest</span>
+              </div>
+              <div className="text-[11px] text-blue-100">
+                Modèle officiel CDD occasionnels • Export Word (.docx) & PDF (Fin 30/06/2027)
+              </div>
+            </div>
+          </div>
+          <span className="bg-amber-400 text-slate-950 font-black text-xs px-3 py-1.5 rounded-xl shadow-2xs">
+            Ouvrir ➔
+          </span>
+        </button>
+      )}
 
       {/* Navigation sous-onglets de Gestion */}
       <div className="bg-white rounded-2xl p-1 shadow-xs border border-slate-200 grid grid-cols-6 gap-0.5 text-center">

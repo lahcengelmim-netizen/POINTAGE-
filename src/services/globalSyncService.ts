@@ -202,6 +202,7 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
         'heures_supplementaires',
         'taches_supplementaires',
         'gazoil_config',
+        'gazoil_configs',
         'gazoil_mouvements',
       ]),
       allowedCorePushTables: new Set<string>(),
@@ -273,6 +274,7 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       'heures_supplementaires',
       'taches_supplementaires',
       'gazoil_config',
+      'gazoil_configs',
       'gazoil_mouvements',
     ]),
     allowedCorePushTables: new Set([
@@ -286,6 +288,7 @@ export function getPermittedSyncScope(user?: UserAccount | null): PermittedSyncS
       'tache_serres',
       'ouvrier_domaine_affectations',
       'gazoil_config',
+      'gazoil_configs',
       'gazoil_mouvements',
     ]),
     canSyncPointage: true,
@@ -350,21 +353,37 @@ export interface GlobalSyncReport {
 }
 
 const inFlightSyncByCompany = new Map<string, Promise<GlobalSyncReport>>();
+const queuedFollowUpByMutexKey = new Map<string, GlobalSyncOptions>();
 
 export async function syncBidirectionalAll(options: GlobalSyncOptions): Promise<GlobalSyncReport> {
   const companyId = (options.companyId || options.user?.company_id || '').trim();
   const mutexKey = `${companyId}__${options.user?.id || 'anon'}`;
   const existing = inFlightSyncByCompany.get(mutexKey);
   if (existing) {
+    // Si une nouvelle écriture locale ou un sync forcé survient pendant un sync en vol,
+    // planifier un seul passage complémentaire juste après la fin du cycle courant.
+    if (options.force || Object.values(getAllPendingOutboxCounts()).some((n) => (n || 0) > 0)) {
+      queuedFollowUpByMutexKey.set(mutexKey, { ...options, companyId });
+    }
     return existing;
   }
 
-  const run = executeBidirectionalSync({ ...options, companyId });
+  const run = (async () => {
+    let lastReport = await executeBidirectionalSync({ ...options, companyId });
+    const followUp = queuedFollowUpByMutexKey.get(mutexKey);
+    if (followUp) {
+      queuedFollowUpByMutexKey.delete(mutexKey);
+      lastReport = await executeBidirectionalSync(followUp);
+    }
+    return lastReport;
+  })();
+
   inFlightSyncByCompany.set(mutexKey, run);
   try {
     return await run;
   } finally {
     inFlightSyncByCompany.delete(mutexKey);
+    queuedFollowUpByMutexKey.delete(mutexKey);
   }
 }
 

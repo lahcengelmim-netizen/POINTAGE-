@@ -18,6 +18,9 @@ import {
   reconcileOuvrierDomaineAffectationsFromRemote,
   mergeHeuresSupplementairesServerData,
   mergeTachesSupplementairesServerData,
+  getSyncedGazoilMouvementIds,
+  markGazoilMouvementsSynced,
+  unmarkGazoilMouvementSynced,
 } from './storage';
 import {
   OUTBOX_KEYS,
@@ -106,6 +109,19 @@ function cleanNullableNumber(value: unknown): number | null {
   if (value === undefined || value === null || value === '') return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isMissingTableError(error: any): boolean {
+  const code = String(error?.code || '').toUpperCase();
+  const msg = String(error?.message || error?.details || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
 }
 
 export const POINTAGES_DB_COLUMNS = [
@@ -259,20 +275,65 @@ export function normalizePayloadForSupabase(tableName: string, rawData: any): an
     return dbRow;
   }
 
-  if (tableName === 'gazoil_config') {
-    return {
-      company_id: data.company_id,
-      stock_initial: data.stock_initial ?? data.stockInitial ?? 0,
-      initial_set: data.initial_set ?? data.initialSet ?? false,
-      seuil_alerte: data.seuil_alerte ?? data.seuilAlerte ?? 20,
+  if (tableName === 'gazoil_config' || tableName === 'gazoil_configs') {
+    const stockInitial = cleanNullableNumber(data.stock_initial ?? data.stockInitial);
+    const seuilAlerte = cleanNullableNumber(data.seuil_alerte ?? data.seuilAlerte);
+    const payload: Record<string, any> = {
+      company_id: cleanNullableText(data.company_id),
+      stock_initial: stockInitial !== null ? Math.round(stockInitial * 100) / 100 : 0,
+      initial_set: Boolean(data.initial_set ?? data.initialSet ?? false),
+      seuil_alerte: seuilAlerte !== null ? Math.round(seuilAlerte * 100) / 100 : 20,
       commande_active:
         data.commande_active !== undefined
           ? data.commande_active
           : data.commandeActive ?? null,
-      notified_below_threshold:
-        data.notified_below_threshold ?? data.notifiedBelowThreshold ?? false,
-      updated_at: data.updated_at || new Date().toISOString(),
+      notified_below_threshold: Boolean(
+        data.notified_below_threshold ?? data.notifiedBelowThreshold ?? false
+      ),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
     };
+    const updatedById = cleanNullableText(data.updated_by_id);
+    if (updatedById) payload.updated_by_id = updatedById;
+    const updatedByNom = cleanNullableText(data.updated_by_nom);
+    if (updatedByNom) payload.updated_by_nom = updatedByNom;
+    const prixUnitaire = cleanNullableNumber(data.prix_unitaire);
+    if (prixUnitaire !== null) payload.prix_unitaire = Math.round(prixUnitaire * 100) / 100;
+    return payload;
+  }
+
+  if (tableName === 'gazoil_mouvements') {
+    const rawQty = cleanNullableNumber(data.quantite ?? data.litres);
+    const quantite = rawQty !== null ? Math.round(rawQty * 100) / 100 : 0;
+    const rawTs = Number(data.timestamp);
+    const remarque = cleanNullableText(data.remarque ?? data.commentaire);
+    const payload: Record<string, any> = {
+      id: String(data.id || '').trim(),
+      company_id: cleanNullableText(data.company_id),
+      type: data.type === 'entree' ? 'entree' : 'sortie',
+      date: String(data.date || '').trim(),
+      quantite,
+      engin_ou_tache:
+        data.type === 'sortie' ? cleanNullableText(data.engin_ou_tache) : null,
+      remarque,
+      timestamp: Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now(),
+      updated_at: cleanNullableText(data.updated_at) || new Date().toISOString(),
+    };
+    if (remarque) {
+      payload.commentaire = remarque;
+    }
+    const createdByNom = cleanNullableText(data.created_by_nom);
+    if (createdByNom) {
+      payload.created_by_nom = createdByNom;
+    }
+    const createdById = cleanNullableText(data.created_by_id);
+    if (createdById && UUID_REGEX.test(createdById)) {
+      payload.created_by_id = createdById;
+    }
+    const createdAt = cleanNullableText(data.created_at);
+    if (createdAt) {
+      payload.created_at = createdAt;
+    }
+    return payload;
   }
 
   if (tableName === 'domaines') {
@@ -358,6 +419,39 @@ function normalizeRemoteRowForLocal(tableName: string, row: any): any {
       createdAt: row.createdAt || row.created_at,
     };
   }
+  if (tableName === 'gazoil_mouvements') {
+    const rawQty = Number(row.quantite ?? row.litres ?? 0);
+    const quantite = Number.isFinite(rawQty) ? Math.round(rawQty * 100) / 100 : 0;
+    const rawTs = Number(row.timestamp || 0);
+    const remarque = row.remarque ?? row.commentaire ?? undefined;
+    return {
+      ...row,
+      quantite,
+      engin_ou_tache: row.engin_ou_tache ? String(row.engin_ou_tache) : undefined,
+      remarque: remarque ? String(remarque) : undefined,
+      timestamp:
+        Number.isFinite(rawTs) && rawTs > 0
+          ? rawTs
+          : row.created_at
+            ? Date.parse(row.created_at) || Date.now()
+            : Date.now(),
+    };
+  }
+  if (tableName === 'gazoil_config' || tableName === 'gazoil_configs') {
+    const rawStockInitial = Number(row.stock_initial ?? row.stockInitial ?? 0);
+    const rawSeuil = Number(row.seuil_alerte ?? row.seuilAlerte ?? 20);
+    return {
+      ...row,
+      stock_initial: Number.isFinite(rawStockInitial)
+        ? Math.round(rawStockInitial * 100) / 100
+        : 0,
+      seuil_alerte: Number.isFinite(rawSeuil) ? Math.round(rawSeuil * 100) / 100 : 20,
+      initial_set: Boolean(row.initial_set ?? row.initialSet ?? false),
+      notified_below_threshold: Boolean(
+        row.notified_below_threshold ?? row.notifiedBelowThreshold ?? false
+      ),
+    };
+  }
   if (
     (tableName === 'companies' ||
       tableName === 'ouvriers' ||
@@ -416,6 +510,31 @@ const OPTIONAL_MIGRATED_COLUMNS_BY_TABLE: Record<string, Set<string>> = {
   domaines: new Set(['updated_at']),
   companies: new Set(['ville', 'updated_at']),
   tache_serres: new Set(['updated_at']),
+  gazoil_config: new Set([
+    'commande_active',
+    'notified_below_threshold',
+    'prix_unitaire',
+    'updated_at',
+    'updated_by_id',
+    'updated_by_nom',
+  ]),
+  gazoil_configs: new Set([
+    'commande_active',
+    'notified_below_threshold',
+    'prix_unitaire',
+    'updated_at',
+    'updated_by_id',
+    'updated_by_nom',
+  ]),
+  gazoil_mouvements: new Set([
+    'engin_ou_tache',
+    'remarque',
+    'commentaire',
+    'created_by_id',
+    'created_by_nom',
+    'created_at',
+    'updated_at',
+  ]),
 };
 
 const detectedUnsupportedOptionalCols = new Map<string, Set<string>>();
@@ -555,7 +674,11 @@ export async function fetchAllFromSupabase(
     }
     if (filters?.orderCol) {
       query = query.order(filters.orderCol, { ascending: filters.ascending ?? true });
-    } else if (tableName !== 'gazoil_config' && typeof query.order === 'function') {
+    } else if (
+      tableName !== 'gazoil_config' &&
+      tableName !== 'gazoil_configs' &&
+      typeof query.order === 'function'
+    ) {
       // Ordre déterministe indispensable avec .range() pour éviter de sauter/dupliquer des lignes > 1000
       query = query.order('id', { ascending: true });
     }
@@ -659,6 +782,7 @@ const FK_TABLE_PRIORITY: Record<string, number> = {
   stock_produits: 110,
   stock_mouvements: 120,
   gazoil_config: 130,
+  gazoil_configs: 130,
   gazoil_mouvements: 140,
   heures_supplementaires: 150,
   taches_supplementaires: 160,
@@ -768,7 +892,15 @@ async function processTypedOutboxQueue(
 
   for (const op of ops) {
     const tableName = TABLE_MAP[op.table] || op.table;
-    if (options?.allowedTables && !options.allowedTables.has(tableName)) {
+    const isGazoilConfigTable =
+      tableName === 'gazoil_config' || tableName === 'gazoil_configs';
+    const tableAllowed =
+      !options?.allowedTables ||
+      options.allowedTables.has(tableName) ||
+      (isGazoilConfigTable &&
+        (options.allowedTables.has('gazoil_config') ||
+          options.allowedTables.has('gazoil_configs')));
+    if (!tableAllowed) {
       continue;
     }
     if (!options?.force && op.nextRetryAt && op.nextRetryAt > Date.now()) {
@@ -788,12 +920,33 @@ async function processTypedOutboxQueue(
       }
 
       if (op.action === 'delete' && op.entityId) {
-        let delQuery = client.from(tableName).delete().eq('id', op.entityId);
-        if (op.companyId && tableName !== 'companies' && typeof delQuery.eq === 'function') {
-          delQuery = delQuery.eq('company_id', op.companyId);
+        if (isGazoilConfigTable) {
+          const targetCompanyId = op.companyId || op.data?.company_id || op.entityId;
+          let { error } = await client
+            .from(tableName)
+            .delete()
+            .eq('company_id', targetCompanyId);
+          if (error && isMissingTableError(error)) {
+            const altTable = tableName === 'gazoil_config' ? 'gazoil_configs' : 'gazoil_config';
+            const altRes = await client
+              .from(altTable)
+              .delete()
+              .eq('company_id', targetCompanyId);
+            error = altRes.error;
+          }
+          if (error) throw error;
+        } else {
+          let delQuery = client.from(tableName).delete().eq('id', op.entityId);
+          if (op.companyId && tableName !== 'companies' && typeof delQuery.eq === 'function') {
+            delQuery = delQuery.eq('company_id', op.companyId);
+          }
+          const { error } = await delQuery;
+          if (error) throw error;
+          if (tableName === 'gazoil_mouvements') {
+            const targetCid = op.companyId || op.data?.company_id;
+            if (targetCid) unmarkGazoilMouvementSynced(targetCid, [op.entityId]);
+          }
         }
-        const { error } = await delQuery;
-        if (error) throw error;
         dequeueOutboxOpsById(queueKey, [op.opId]);
         result.pushedCount += 1;
       } else if (op.data) {
@@ -804,8 +957,32 @@ async function processTypedOutboxQueue(
         if (tableName !== 'companies' && !normalized?.company_id && op.companyId) {
           normalized.company_id = op.companyId;
         }
-        const conflictCol = tableName === 'gazoil_config' ? 'company_id' : 'id';
+        const conflictCol = isGazoilConfigTable ? 'company_id' : 'id';
         let { error } = await upsertWithColumnFallback(client, tableName, normalized, conflictCol);
+
+        // Fallback automatique gazoil_config <-> gazoil_configs si une table n'existe pas dans le schéma distant
+        if (error && isGazoilConfigTable && isMissingTableError(error)) {
+          const altTable = tableName === 'gazoil_config' ? 'gazoil_configs' : 'gazoil_config';
+          const altRes = await upsertWithColumnFallback(client, altTable, normalized, 'company_id');
+          error = altRes.error;
+        }
+
+        // Si violation FK (23503) sur created_by_id pour gazoil_mouvements (profiles), retenter sans created_by_id
+        if (
+          error &&
+          tableName === 'gazoil_mouvements' &&
+          'created_by_id' in normalized &&
+          (String(error?.code || '') === '23503' || String(error?.message || '').includes('23503'))
+        ) {
+          const { created_by_id: _omit, ...withoutCreatorId } = normalized;
+          const retryRes = await upsertWithColumnFallback(
+            client,
+            tableName,
+            withoutCreatorId,
+            conflictCol
+          );
+          error = retryRes.error;
+        }
 
         // Si violation FK (23503) sur ouvrier_id pour pointages/affectations :
         // Ne synchroniser l'ouvrier parent QUE s'il est vérifié, non provisoire, et autorisé par le rôle.
@@ -831,6 +1008,11 @@ async function processTypedOutboxQueue(
         }
 
         if (error) throw error;
+        if (tableName === 'gazoil_mouvements') {
+          const targetCid = normalized.company_id || op.companyId;
+          const mvtId = normalized.id || op.entityId;
+          if (targetCid && mvtId) markGazoilMouvementsSynced(targetCid, [mvtId]);
+        }
         // Défilement atomique immédiat dès confirmation serveur pour ne jamais perdre la progression
         dequeueOutboxOpsById(queueKey, [op.opId]);
         result.pushedCount += 1;
@@ -1010,8 +1192,9 @@ export async function enqueueUnsyncedLocalEntitiesForAdmin(
   );
   const gzConfigMap = safeReadJson<Record<string, any>>(STORAGE_KEYS.GAZOIL_CONFIG, {});
   const gzCfg = gzConfigMap?.[companyId];
+  const syncedGzMvtIds = getSyncedGazoilMouvementIds(companyId);
   const localGzMvts = safeReadJson<any[]>(STORAGE_KEYS.GAZOIL_MOUVEMENTS, []).filter(
-    (m) => m?.id && m.company_id === companyId
+    (m) => m?.id && m.company_id === companyId && !syncedGzMvtIds.has(String(m.id))
   );
 
   await Promise.all([
@@ -1069,21 +1252,50 @@ export async function enqueueUnsyncedLocalEntitiesForAdmin(
     enqueueIfMissingRemotely('pointages', OUTBOX_KEYS.POINTAGE, localPointages, (p) => String(p.id)),
     enqueueIfMissingRemotely('recolte_entries', OUTBOX_KEYS.RECOLTE, localRecoltes, (r) => String(r.id)),
     (async () => {
-      if (gzCfg && (gzCfg.initialSet || Number(gzCfg.stockInitial || 0) > 0)) {
-        if (!options?.allowedTables || options.allowedTables.has('gazoil_config')) {
-          const remoteGz = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
-          if (!remoteGz.error && Array.isArray(remoteGz.data) && remoteGz.data.length === 0) {
-            if (!alreadyQueuedKeySet.has(`gazoil_config::${companyId}`)) {
-              enqueueOutboxOp(OUTBOX_KEYS.GAZOIL, {
-                table: 'gazoil_config',
-                entityId: companyId,
-                action: 'upsert',
-                data: { ...gzCfg, company_id: companyId },
-                companyId,
-              });
-              alreadyQueuedKeySet.add(`gazoil_config::${companyId}`);
-              result.queuedCount += 1;
+      if (
+        gzCfg &&
+        (gzCfg.initialSet || Number(gzCfg.stockInitial || 0) > 0 || gzCfg.commandeActive)
+      ) {
+        if (
+          !options?.allowedTables ||
+          options.allowedTables.has('gazoil_config') ||
+          options.allowedTables.has('gazoil_configs')
+        ) {
+          const hasPendingGzConfig =
+            alreadyQueuedKeySet.has(`gazoil_config::${companyId}`) ||
+            alreadyQueuedKeySet.has(`gazoil_config::gz_cfg_${companyId}`) ||
+            alreadyQueuedKeySet.has(`gazoil_configs::${companyId}`) ||
+            alreadyQueuedKeySet.has(`gazoil_configs::gz_cfg_${companyId}`);
+
+          let remoteGz = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
+          let targetTable: 'gazoil_config' | 'gazoil_configs' = 'gazoil_config';
+          if (remoteGz.error && isMissingTableError(remoteGz.error)) {
+            remoteGz = await fetchAllFromSupabase(client, 'gazoil_configs', { companyId });
+            targetTable = 'gazoil_configs';
+          } else if (!remoteGz.error && Array.isArray(remoteGz.data) && remoteGz.data.length === 0) {
+            const altGz = await fetchAllFromSupabase(client, 'gazoil_configs', { companyId });
+            if (!altGz.error && Array.isArray(altGz.data) && altGz.data.length > 0) {
+              remoteGz = altGz;
+              targetTable = 'gazoil_configs';
             }
+          }
+
+          if (remoteGz.error) {
+            result.errors.push({
+              table: targetTable,
+              error: remoteGz.error.message || String(remoteGz.error),
+            });
+          } else if (Array.isArray(remoteGz.data) && remoteGz.data.length === 0 && !hasPendingGzConfig) {
+            enqueueOutboxOp(OUTBOX_KEYS.GAZOIL, {
+              table: targetTable,
+              entityId: `gz_cfg_${companyId}`,
+              action: 'upsert',
+              data: { ...gzCfg, company_id: companyId },
+              companyId,
+            });
+            alreadyQueuedKeySet.add(`${targetTable}::gz_cfg_${companyId}`);
+            alreadyQueuedKeySet.add(`${targetTable}::${companyId}`);
+            result.queuedCount += 1;
           }
         }
       }
@@ -1279,13 +1491,22 @@ export async function pullAllCoreModulesFromSupabase(
     }
   }
 
-  // 10. Gazoil Config & Mouvements
-  if (isAllowed('gazoil_config')) {
-    const res = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
+  // 10. Gazoil Config & Mouvements (avec fallback gazoil_config <-> gazoil_configs)
+  if (isAllowed('gazoil_config') || isAllowed('gazoil_configs')) {
+    let res = await fetchAllFromSupabase(client, 'gazoil_config', { companyId });
+    if (res.error && isMissingTableError(res.error)) {
+      res = await fetchAllFromSupabase(client, 'gazoil_configs', { companyId });
+    } else if (!res.error && (!res.data || res.data.length === 0)) {
+      const altRes = await fetchAllFromSupabase(client, 'gazoil_configs', { companyId });
+      if (!altRes.error && Array.isArray(altRes.data) && altRes.data.length > 0) {
+        res = altRes;
+      }
+    }
     if (res.error) {
       pushPullError('gazoil_config', res.error);
     } else if (res.data && res.data.length > 0) {
-      reconcileGazoilConfigFromRemote(companyId, res.data[0]);
+      const normalizedCfg = normalizeRemoteRowForLocal('gazoil_config', res.data[0]);
+      reconcileGazoilConfigFromRemote(companyId, normalizedCfg);
       report.pulledCounts.gazoil_config = res.data.length;
     }
   }
@@ -1294,9 +1515,14 @@ export async function pullAllCoreModulesFromSupabase(
     const res = await fetchAllFromSupabase(client, 'gazoil_mouvements', { companyId });
     if (res.error) {
       pushPullError('gazoil_mouvements', res.error);
-    } else if (res.data && res.data.length > 0) {
-      reconcileGazoilMouvementsFromRemote(companyId, res.data);
-      report.pulledCounts.gazoil_mouvements = res.data.length;
+    } else if (Array.isArray(res.data)) {
+      const normalizedMvts = res.data.map((r) =>
+        normalizeRemoteRowForLocal('gazoil_mouvements', r)
+      );
+      reconcileGazoilMouvementsFromRemote(companyId, normalizedMvts, {
+        isAuthoritativeSnapshot: true,
+      });
+      report.pulledCounts.gazoil_mouvements = normalizedMvts.length;
     }
   }
 
@@ -1363,6 +1589,9 @@ export function subscribeCoreRealtime(companyId: string, onChange: () => void) {
       'taches',
       'domaines',
       'serres',
+      'gazoil_config',
+      'gazoil_configs',
+      'gazoil_mouvements',
     ];
     let channel = supabase.channel(`public:core:${companyId}`);
     for (const table of tables) {

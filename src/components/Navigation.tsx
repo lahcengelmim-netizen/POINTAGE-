@@ -36,7 +36,8 @@ export type ActiveScreen =
   | 'recap'
   | 'gestion'
   | 'heures_supp'
-  | 'taches_supp';
+  | 'taches_supp'
+  | 'contrats_cdd';
 
 interface NavigationProps {
   activeScreen: ActiveScreen;
